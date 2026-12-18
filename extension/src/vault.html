@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Touchcode</title>
+  <link rel="stylesheet" href="common.css">
+  <style>
+    body { padding: 24px; }
+    main { max-width: 760px; margin: 0 auto; }
+    details summary { cursor: pointer; color: var(--muted); margin: 6px 0; }
+    details.card > summary { margin: 0; }
+    details.card[open] > summary { margin-bottom: 10px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+    h3 { font-size: 14px; margin: 14px 0 6px; }
+    .provider { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+    .keys { margin: 0 0 10px; padding-left: 18px; }
+    .panel { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-top: 10px; }
+    .tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 10px; }
+    .tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--accent); }
+    #cam-video { width: 100%; max-height: 360px; border-radius: 8px; background: #000; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Touchcode</h1>
+  <div id="status" class="status" hidden></div>
+
+  <section class="card" id="vault">
+    <h2>Vault</h2>
+
+    <div id="v-create" hidden>
+      <p>No vault here yet. Enroll one or more security keys (a spare key kept somewhere safe is a good idea), save the recovery code, then create the vault.</p>
+      <ul id="create-keys" class="keys"></ul>
+      <div class="row">
+        <input id="create-label" placeholder="Name this key, e.g. Blue YubiKey" maxlength="64" style="flex:1">
+        <button id="create-enroll" class="primary">Enroll security key</button>
+      </div>
+      <div id="create-step2" hidden>
+        <p><strong>Write down this recovery code.</strong> It is the only way back in if you lose your keys. It is shown once.</p>
+        <div id="create-code" class="recovery"></div>
+        <label><span>Type the last group of the code to confirm you saved it</span><input id="create-confirm" autocomplete="off"></label>
+        <button id="create-finish" class="primary">Create vault (touch each key once more)</button>
+      </div>
+      <details>
+        <summary>…or import an exported vault file</summary>
+        <p class="small muted">The file stays encrypted. After importing, unlock it with one of its keys enrolled in this browser, or with its recovery code.</p>
+        <input id="import-new" type="file" accept=".json,.bin,application/json,application/octet-stream">
+      </details>
+    </div>
+
+    <div id="v-locked" hidden>
+      <p>Vault version <span id="locked-version"></span> is locked.</p>
+      <p class="small muted" id="locked-keys"></p>
+      <div class="row">
+        <button id="unlock-key" class="primary">Unlock with security key</button>
+      </div>
+      <details id="recovery-unlock">
+        <summary>Unlock with recovery code or SSH backup code</summary>
+        <div class="row"><input id="unlock-code" autocomplete="off" spellcheck="false" style="flex:1"><button id="unlock-code-btn">Unlock</button></div>
+      </details>
+      <details id="ssh-unlock" hidden>
+        <summary>Get the code from an SSH key backup</summary>
+        <p class="small muted">Download the encrypted code for your SSH key and decrypt it with <a href="https://age-encryption.org" target="_blank" rel="noopener">age</a> on a computer that has the private key, for example <code>age -d -i ~/.ssh/id_ed25519 touchcode-ssh-backup.age</code>. Enter the code it prints above. The private key never goes into the browser.</p>
+        <div id="ssh-backups"></div>
+      </details>
+    </div>
+
+    <div id="v-unlocked" hidden>
+      <div class="row" style="justify-content: space-between">
+        <p class="muted small" id="v-meta"></p>
+        <div class="row"><button id="refresh">Sync</button><button id="lock">Lock</button></div>
+      </div>
+      <div id="codes"></div>
+
+      <div class="row" style="margin-top:14px">
+        <button id="add-open" class="primary" aria-expanded="false" aria-controls="add-panel">Add code</button>
+        <button id="bulk-open" aria-expanded="false" aria-controls="bulk-panel">Bulk import</button>
+      </div>
+
+      <div id="add-panel" class="panel" hidden>
+        <div class="tabs" role="tablist" aria-label="How to add the code">
+          <button role="tab" data-method="qr-image">QR image</button>
+          <button role="tab" data-method="webcam">Webcam</button>
+          <button role="tab" data-method="uri">otpauth:// link</button>
+          <button role="tab" data-method="secret">Secret</button>
+        </div>
+        <div data-pane="qr-image" role="tabpanel">
+          <label><span>A screenshot or photo of the site's QR code. You can also paste an image here (Ctrl+V).</span><input id="add-qr" type="file" accept="image/*"></label>
+        </div>
+        <div data-pane="webcam" role="tabpanel">
+          <p class="small muted" id="cam-status"></p>
+          <video id="cam-video" playsinline muted hidden></video>
+          <button id="cam-retry" hidden>Try the camera again</button>
+        </div>
+        <div data-pane="uri" role="tabpanel">
+          <label><span>otpauth:// link, e.g. from the site's "can't scan the code?" option</span><textarea id="add-uri" rows="2" spellcheck="false" placeholder="otpauth://totp/GitHub:alice?secret=...&amp;issuer=GitHub"></textarea></label>
+        </div>
+        <div data-pane="secret" role="tabpanel">
+          <div class="grid2">
+            <label><span>Issuer</span><input id="add-issuer" placeholder="GitHub"></label>
+            <label><span>Account</span><input id="add-account"></label>
+          </div>
+          <label><span>Secret (base32)</span><input id="add-secret" autocomplete="off" spellcheck="false"></label>
+          <div class="grid3">
+            <label><span>Algorithm</span><select id="add-alg"><option>SHA1</option><option>SHA256</option><option>SHA512</option></select></label>
+            <label><span>Digits</span><select id="add-digits"><option>6</option><option>7</option><option>8</option></select></label>
+            <label><span>Period (s)</span><input id="add-period" type="number" value="30" min="1" max="300"></label>
+          </div>
+        </div>
+        <label><span>Domains where this code may be filled (comma separated, required)</span><input id="add-domains" placeholder="github.com"></label>
+        <div class="row"><button id="add" class="primary">Save code</button><button id="add-cancel">Cancel</button></div>
+      </div>
+
+      <div id="bulk-panel" class="panel" hidden>
+        <p class="small muted" id="bulk-help"></p>
+        <input id="bulk-file" type="file" accept=".json,application/json">
+        <div id="bulk-review" hidden>
+          <p class="small" id="bulk-summary"></p>
+          <table>
+            <thead><tr><th><input type="checkbox" id="bulk-all" checked aria-label="Select all"></th><th>Code</th><th>Domains where it may be filled (guessed; empty means copy only)</th></tr></thead>
+            <tbody id="bulk-rows"></tbody>
+          </table>
+          <div class="row" style="margin-top:8px"><button id="bulk-save" class="primary">Import selected codes</button></div>
+        </div>
+        <div class="row" style="margin-top:8px"><button id="bulk-cancel">Cancel</button></div>
+      </div>
+
+      <h2 style="margin-top:18px">Keys</h2>
+      <p class="small muted">A security key works only in the browser where it was enrolled. Enroll each key you want to use here; names are stored with the vault so every browser shows them.</p>
+      <table><thead><tr><th>Name</th><th>Type</th><th>Where</th><th>Added</th><th></th></tr></thead><tbody id="slots"></tbody></table>
+      <div class="row" style="margin-top:10px">
+        <input id="newkey-label" placeholder="Name for the new key, e.g. Backup YubiKey" maxlength="64" style="flex:1">
+        <button id="add-key">Add security key</button>
+        <button id="new-recovery">Replace recovery code</button>
+      </div>
+      <details id="ssh-add">
+        <summary>Add an SSH key backup</summary>
+        <p class="small muted">Another way back in if you lose your security keys: a code that opens the vault, encrypted to your SSH public key in the <a href="https://age-encryption.org" target="_blank" rel="noopener">age</a> format. Only the public key is needed here. To use it, decrypt the code with <code>age</code> and your private key, then enter it like a recovery code. Works with ssh-ed25519 and ssh-rsa keys, including passphrase-protected ones.</p>
+        <label><span>SSH public key, e.g. the contents of ~/.ssh/id_ed25519.pub</span><textarea id="ssh-key" rows="2" spellcheck="false" placeholder="ssh-ed25519 AAAA… you@laptop"></textarea></label>
+        <div class="row"><input id="ssh-label" placeholder="Name (defaults to the key's comment)" maxlength="64" style="flex:1"><button id="add-ssh">Add SSH key backup</button></div>
+      </details>
+      <div id="new-recovery-box" hidden>
+        <p><strong>New recovery code (shown once, the old one no longer works for new versions):</strong></p>
+        <div id="new-recovery-code" class="recovery"></div>
+      </div>
+
+      <h2 style="margin-top:18px">Backup</h2>
+      <p class="small muted">The exported file is the whole encrypted vault: codes, key slots and the recovery code slot. Any of the vault's keys (in the browser that enrolled it) or its recovery code opens it. Importing a file adds the codes this vault is missing.</p>
+      <div class="row">
+        <button id="export">Export encrypted vault</button>
+        <label class="button" style="margin:0; display:inline-block">Import vault file<input id="import-merge" type="file" accept=".json,.bin,application/json,application/octet-stream" hidden></label>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Settings</h2>
+    <div class="grid2">
+      <label><span>Auto-lock after (minutes)</span><input id="autolock" type="number" min="1" max="240"></label>
+      <label><span>Log level (DevTools console)</span>
+        <select id="loglevel"><option>debug</option><option>info</option><option>warn</option><option>error</option></select></label>
+    </div>
+    <button id="save-settings">Save settings</button>
+  </section>
+
+  <details class="card" id="storage">
+    <summary><strong>Cloud sync and backup</strong> (optional) · <span id="storage-summary"></span></summary>
+    <p>Vault stored in <strong id="storage-name"></strong>: <span id="storage-where"></span>.
+      <span id="storage-note" class="muted small"></span></p>
+    <div class="row" id="storage-actions">
+      <button id="storage-test" hidden>Test connection</button>
+      <button id="storage-disconnect" class="danger" hidden>Stop using this provider</button>
+    </div>
+    <div id="storage-connect" hidden>
+      <p class="muted small">Touchcode works without any of these. A provider keeps a copy of the vault and syncs it between browsers; it only ever receives the encrypted vault. This extension's origin is <code id="my-origin"></code>; providers that bind tokens to an origin need it.</p>
+      <div id="providers"></div>
+    </div>
+  </details>
+</main>
+<script type="module" src="vault.js"></script>
+</body>
+</html>

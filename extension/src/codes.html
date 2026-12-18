@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Touchcode</title>
+  <link rel="stylesheet" href="common.css">
+  <style>
+    body { padding: 14px; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    #search { margin-bottom: 8px; }
+    #list { max-height: 420px; overflow: auto; }
+    details summary { cursor: pointer; color: var(--muted); margin: 10px 0 6px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Touchcode</h1>
+    <button id="manage" title="Open vault settings">Manage</button>
+  </header>
+  <div id="status" class="status" hidden></div>
+
+  <section id="unconfigured" hidden>
+    <p>No vault here yet. Create or import one in the settings.</p>
+    <button id="setup" class="primary">Set up</button>
+  </section>
+
+  <section id="touch" hidden>
+    <p id="touch-prompt">Touch your security key to get a code.</p>
+    <button id="touch-key" class="primary">Use security key</button>
+    <details>
+      <summary>Use the recovery code or an SSH backup code instead</summary>
+      <div class="row"><input id="code" autocomplete="off" spellcheck="false" placeholder="ABCD-EFGH-…" style="flex:1"><button id="use-code">Open</button></div>
+    </details>
+  </section>
+
+  <section id="codes" hidden>
+    <div id="matches"></div>
+    <input id="search" type="search" placeholder="Search codes" autocomplete="off">
+    <div id="list"></div>
+    <p class="small muted">Click a code to copy it. This window closes after a fill or copy, or after two minutes.</p>
+  </section>
+
+  <script type="module" src="codes.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "touchcode-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser extension: TOTP codes from an encrypted vault unlocked with FIDO2 PRF security keys, with optional cloud storage providers.",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:e2e": "node build.mjs --no-zip && node tests/e2e/run.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

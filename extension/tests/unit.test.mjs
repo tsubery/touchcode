@@ -1,0 +1,676 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes as nodeRandom } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { ext, setExtForTests } from '../src/lib/ext.js';
+import { setLogLevel } from '../src/lib/log.js';
+import { hotp, totp } from '../src/lib/totp.js';
+import { base32Decode, base32Encode } from '../src/lib/base32.js';
+import { parseOtpauthUri, newEntry } from '../src/lib/otpauth.js';
+import { normalizeDomain, hostnameMatches, eligibleTabHostname, suggestDomain } from '../src/lib/domain.js';
+import { fromBase64Url, toBase64Url, utf8 } from '../src/lib/bytes.js';
+import * as fmt from '../src/lib/vault-format.js';
+import { HomefolderClient, buildPermissionRequestUrl, parseRedirectResult, encodeFolderPath, validateOrigin } from '../src/providers/homefolder/client.js';
+import { homefolder } from '../src/providers/homefolder/index.js';
+import { local, LOCAL_KEEP_VERSIONS } from '../src/providers/local.js';
+import { PROVIDERS, getProvider } from '../src/providers/index.js';
+import { BackendConflictError } from '../src/providers/errors.js';
+import { VaultService, RollbackError, UnreadableVersionError, ForeignVaultError, parseVaultFile, exportFilename } from '../src/lib/vault-service.js';
+import * as store from '../src/lib/store.js';
+import { parseAuthenticatorExport } from '../src/lib/importers/index.js';
+import { FakeHomefolder, fakeExt } from './fake-homefolder.mjs';
+
+setLogLevel(process.env.TC_LOG ?? 'warn');
+
+// ---------------------------------------------------------------- TOTP
+
+test('RFC 6238 test vectors', async () => {
+  const sha1 = utf8('12345678901234567890');
+  const sha256 = utf8('12345678901234567890123456789012');
+  const sha512 = utf8('1234567890123456789012345678901234567890123456789012345678901234');
+  const cases = [
+    [59, '94287082', '46119246', '90693936'],
+    [1111111109, '07081804', '68084774', '25091201'],
+    [1234567890, '89005924', '91819424', '93441116'],
+    [20000000000, '65353130', '77737706', '47863826'],
+  ];
+  for (const [t, c1, c256, c512] of cases) {
+    assert.equal((await totp(sha1, { timeMs: t * 1000, digits: 8 })).code, c1);
+    assert.equal((await totp(sha256, { timeMs: t * 1000, digits: 8, algorithm: 'SHA256' })).code, c256);
+    assert.equal((await totp(sha512, { timeMs: t * 1000, digits: 8, algorithm: 'SHA512' })).code, c512);
+  }
+});
+
+test('RFC 4226 HOTP vectors', async () => {
+  const expected = ['755224', '287082', '359152', '969429', '338314'];
+  for (let i = 0; i < expected.length; i++) assert.equal(await hotp(utf8('12345678901234567890'), i), expected[i]);
+});
+
+test('base32 round trip and validation', () => {
+  const bytes = new Uint8Array(nodeRandom(20));
+  assert.deepEqual(base32Decode(base32Encode(bytes)), bytes);
+  assert.deepEqual(base32Decode('jbsw y3dp-ehpk 3pxp'), base32Decode('JBSWY3DPEHPK3PXP'));
+  assert.throws(() => base32Decode('ABC1'), /invalid base32/);
+});
+
+test('otpauth URI parsing', () => {
+  const p = parseOtpauthUri('otpauth://totp/GitHub:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&digits=6&period=30');
+  assert.equal(p.issuer, 'GitHub');
+  assert.equal(p.account, 'alice@example.com');
+  assert.equal(p.secret, 'JBSWY3DPEHPK3PXP');
+  assert.throws(() => parseOtpauthUri('otpauth://hotp/X?secret=JBSWY3DPEHPK3PXP&counter=1'), /only TOTP/);
+  assert.throws(() => parseOtpauthUri('otpauth://totp/X?secret=JBSW'), /shorter than 80 bits/);
+  // 26-char secrets (16 bytes + 2 stray bits) are common and must be accepted.
+  assert.equal(parseOtpauthUri('otpauth://totp/X?secret=JBSWY3DPEHPK3PXPJBSWY3DPEZ').secret.length, 26);
+  const e = newEntry({ ...p, domains: ['https://GitHub.com/login'] });
+  assert.deepEqual(e.domains, ['github.com']);
+});
+
+test('domain binding', () => {
+  assert.equal(normalizeDomain(' Example.COM. '), 'example.com');
+  assert.ok(hostnameMatches('login.github.com', 'github.com'));
+  assert.ok(!hostnameMatches('evilgithub.com', 'github.com'));
+  assert.ok(!hostnameMatches('github.com.evil.io', 'github.com'));
+  assert.throws(() => normalizeDomain('localhost'), /two labels/);
+  assert.equal(eligibleTabHostname('http://github.com/'), null);
+  assert.equal(eligibleTabHostname('https://github.com/x'), 'github.com');
+});
+
+// ---------------------------------------------------------------- vault format
+
+async function sampleVault() {
+  const vaultId = toBase64Url(new Uint8Array(nodeRandom(16)));
+  const dekRaw = new Uint8Array(nodeRandom(32));
+  const recovery = fmt.newRecoveryCode();
+  const slot = await fmt.makeSlot({ vaultId, base: { type: 'recovery-code', label: 'Recovery code' }, secret: recovery.bytes, dekRaw });
+  const header = { format: fmt.FORMAT, format_version: 1, vault_id: vaultId, version: 1, created_at: new Date().toISOString(), slots: [slot], revoked_slot_ids: [] };
+  const payload = { vault_id: vaultId, version: 1, entries: [newEntry({ issuer: 'X', account: 'a', secret: 'JBSWY3DPEHPK3PXP', domains: ['x.com'] })] };
+  const envelope = await fmt.sealEnvelope({ header, dekRaw, payload });
+  return { vaultId, dekRaw, recovery, slot, envelope };
+}
+
+test('vault seal/open round trip, padding and serialization', async () => {
+  const { envelope, dekRaw } = await sampleVault();
+  const bytes = fmt.serializeEnvelope(envelope);
+  const parsed = fmt.parseEnvelope(bytes);
+  const payload = await fmt.openEnvelope(parsed, dekRaw);
+  assert.equal(payload.entries.length, 1);
+  assert.equal(fromBase64Url(envelope.payload.ct).length % 1024, 16); // padded plaintext + GCM tag
+  // A server that returns parsed JSON instead of bytes still works.
+  assert.equal((await fmt.openEnvelope(fmt.parseEnvelope(JSON.parse(new TextDecoder().decode(bytes))), dekRaw)).entries.length, 1);
+});
+
+test('header tampering breaks authentication', async () => {
+  const { envelope, dekRaw } = await sampleVault();
+  const tampered = structuredClone(envelope);
+  tampered.slots[0].label = 'evil';
+  await assert.rejects(fmt.openEnvelope(tampered, dekRaw), /Authentication failed/);
+  const bumped = structuredClone(envelope);
+  bumped.version = 2;
+  await assert.rejects(fmt.openEnvelope(bumped, dekRaw), /Authentication failed/);
+});
+
+test('recovery code unwraps the data key; a wrong code does not', async () => {
+  const { vaultId, dekRaw, recovery, slot } = await sampleVault();
+  const out = await fmt.unwrapDek({ vaultId, slot, secret: fmt.parseRecoveryCode(recovery.code.toLowerCase()) });
+  assert.deepEqual(out, dekRaw);
+  await assert.rejects(fmt.unwrapDek({ vaultId, slot, secret: fmt.newRecoveryCode().bytes }), /Authentication failed/);
+  // Slot moved to another vault id must not unwrap.
+  await assert.rejects(fmt.unwrapDek({ vaultId: toBase64Url(new Uint8Array(16)), slot, secret: recovery.bytes }), /Authentication failed/);
+});
+
+test('filenames', () => {
+  assert.equal(fmt.filenameForVersion(42), 'vault.0000000042.bin');
+  assert.equal(fmt.versionFromFilename('vault.0000000042.bin'), 42);
+  assert.equal(fmt.versionFromFilename('vault.42.bin'), null);
+});
+
+// ---------------------------------------------------------------- homefolder client
+
+test('permission link uses RFC 9396 authorization_details, and redirect parsing', () => {
+  const url = new URL(buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'Touchcode (Chrome)', folder: 'secrets/totp', origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop', redirectUri: 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/', state: 'x'.repeat(20) }));
+  assert.equal(url.pathname, '/dashboard/permissions/request');
+  assert.deepEqual([...url.searchParams.keys()].sort(), ['authorization_details', 'name', 'origins', 'redirect_uri', 'state']);
+  assert.equal(url.searchParams.get('name'), 'Touchcode (Chrome)');
+  assert.deepEqual(JSON.parse(url.searchParams.get('authorization_details')), [{ type: 'homefolder_folder', folder: 'secrets/totp', actions: ['list', 'read', 'create'] }]);
+  assert.deepEqual(JSON.parse(url.searchParams.get('origins')), ['chrome-extension://abcdefghijklmnopabcdefghijklmnop']);
+  assert.equal(url.searchParams.get('redirect_uri'), 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/');
+  assert.equal(url.searchParams.get('state'), 'x'.repeat(20));
+  assert.ok(!url.search.includes('template.'), 'the old base64 template scheme is gone');
+  // A plain link (no extension hand-off) carries only name and authorization_details.
+  const plain = new URL(buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'X', folder: 'a/b' }));
+  assert.deepEqual([...plain.searchParams.keys()].sort(), ['authorization_details', 'name']);
+  assert.throws(() => buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'X', folder: 'a/b', redirectUri: 'https://x.chromiumapp.org/', state: 'x'.repeat(20) }), /origin/);
+
+  const ok = parseRedirectResult(`https://id.chromiumapp.org/#token=secret-token-123&tenant_origin=${encodeURIComponent('https://me.homefolder.ai')}&state=${'x'.repeat(20)}&expires_at=`, 'x'.repeat(20));
+  assert.equal(ok.tenantOrigin, 'https://me.homefolder.ai');
+  assert.equal(ok.expiresAt, null);
+  assert.throws(() => parseRedirectResult('https://id.chromiumapp.org/#token=abcdefghi&state=other', 'x'.repeat(20)), /state mismatch/);
+  assert.throws(() => parseRedirectResult(`https://id.chromiumapp.org/#error=access_denied&state=${'x'.repeat(20)}`, 'x'.repeat(20)), /declined/);
+  assert.throws(() => validateOrigin('https://me.homefolder.ai/'), /no path/);
+  assert.throws(() => validateOrigin('http://me.homefolder.ai'), /https/);
+  assert.equal(encodeFolderPath('secrets/totp vault'), 'secrets/totp%20vault');
+  assert.throws(() => encodeFolderPath('secrets/../x'), /reserved/);
+});
+
+// ---------------------------------------------------------------- vault service end to end (fake server)
+
+const EXT_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
+const RP_ID = 'abcdefghijklmnopabcdefghijklmnop';
+
+// Fake authenticators: credential id -> secret; PRF = HMAC-SHA256(secret, salt).
+function fakeKeys() {
+  const authenticators = new Map();
+  let present = null; // when set, only these credential ids answer (the key that is plugged in)
+  const evaluatePrf = async (slots) => {
+    const slot = slots.find((s) => authenticators.has(s.credential_id) && (!present || present.has(s.credential_id)));
+    if (!slot) throw new DOMException('no key', 'NotAllowedError');
+    const output = new Uint8Array(createHmac('sha256', authenticators.get(slot.credential_id)).update(fromBase64Url(slot.prf_salt)).digest());
+    return { slot, output };
+  };
+  const enroll = (label = 'Key A') => {
+    const credentialId = new Uint8Array(nodeRandom(32));
+    authenticators.set(toBase64Url(credentialId), nodeRandom(32));
+    return { credentialId, rpId: RP_ID, label };
+  };
+  const only = (...keys) => {
+    present = keys.length ? new Set(keys.map((k) => toBase64Url(k.credentialId))) : null;
+  };
+  return { evaluatePrf, enroll, only, authenticators };
+}
+
+function setup({ origins = [EXT_ORIGIN], ext = fakeExt() } = {}) {
+  setExtForTests(ext);
+  const server = new FakeHomefolder();
+  server.addToken('tok-good-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create'], origins });
+  const fetchImpl = server.fetchAs(EXT_ORIGIN);
+  const client = new HomefolderClient({ tenantOrigin: server.tenantOrigin, token: 'tok-good-123', fetchImpl });
+  const config = { provider: 'homefolder', tenantOrigin: server.tenantOrigin, folder: 'secrets/totp', token: 'tok-good-123' };
+  const backend = homefolder.openBackend(config, { fetchImpl });
+  const keys = fakeKeys();
+  const vault = new VaultService({ backend, evaluatePrf: keys.evaluatePrf, deviceLabel: 'test' });
+  const localVault = new VaultService({ backend: local.openBackend({ provider: 'local' }), evaluatePrf: keys.evaluatePrf, deviceLabel: 'test' });
+  return { server, client, config, fetchImpl, backend, vault, localVault, ...keys };
+}
+
+const entry = (issuer, secret = 'JBSWY3DPEHPK3PXP') => newEntry({ issuer, account: 'a', secret, domains: [`${issuer.toLowerCase()}.com`] });
+const SECRET2 = 'KRUGS4ZANFZSAYJAORSXG5BAONSWG4TF';
+
+test('create, add entries, lock, unlock with key and recovery code', async () => {
+  const { server, vault, enroll } = setup();
+  const recovery = fmt.newRecoveryCode();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: recovery.bytes });
+  assert.ok(server.files.has('secrets/totp/vault.0000000001.bin'));
+  assert.equal(server.files.get('secrets/totp/vault.0000000001.bin').final, true);
+
+  await vault.mutate('add', ({ payload }) => payload.entries.push(newEntry({ issuer: 'GitHub', account: 'a', secret: 'JBSWY3DPEHPK3PXP', domains: ['github.com'] })));
+  assert.equal((await vault.current()).payload.entries.length, 1);
+
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  assert.equal(loaded.envelope.version, 2);
+  assert.equal((await vault.unlockWithSecurityKey(loaded, RP_ID)).entries.length, 1);
+
+  await store.lock();
+  await assert.rejects(vault.unlockWithRecoveryCode(loaded, fmt.newRecoveryCode().code), /does not match/);
+  assert.equal((await vault.unlockWithRecoveryCode(loaded, recovery.code)).entries[0].issuer, 'GitHub');
+  await assert.rejects(vault.createVault({ keys: [enroll()], recoveryCodeBytes: recovery.bytes }), /already exists/);
+});
+
+test('concurrent writers: the loser retries on top and nothing is lost', async () => {
+  const { vault, enroll, backend, evaluatePrf } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const otherDevice = new VaultService({ backend, evaluatePrf, deviceLabel: 'other' });
+  let raced = false;
+  await vault.mutate('device A adds', async ({ payload }) => {
+    if (!raced) {
+      raced = true; // another device saves between our read and our write
+      await otherDevice.mutate('device B adds', ({ payload: p }) => p.entries.push(newEntry({ issuer: 'B', account: 'b', secret: 'JBSWY3DPEHPK3PXP', domains: ['b.com'] })));
+    }
+    payload.entries.push(newEntry({ issuer: 'A', account: 'a', secret: 'JBSWY3DPEHPK3PXP', domains: ['a.com'] }));
+  });
+  const { envelope, payload } = await vault.current();
+  assert.equal(envelope.version, 3);
+  assert.deepEqual(payload.entries.map((e) => e.issuer).sort(), ['A', 'B']);
+});
+
+test('junk and rollback are detected', async () => {
+  const { server, vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.mutate('v2', ({ payload }) => payload.entries.push(newEntry({ issuer: 'K', account: '', secret: 'JBSWY3DPEHPK3PXP', domains: ['k.com'] })));
+
+  // Junk file with a higher version: skipped, and the next save goes above it.
+  server.files.set('secrets/totp/vault.0000000009.bin', { bytes: utf8('{"not":"a vault"}'), final: true });
+  const saved = await vault.mutate('v10', ({ payload }) => payload.entries.push(newEntry({ issuer: 'L', account: '', secret: 'JBSWY3DPEHPK3PXP', domains: ['l.com'] })));
+  assert.equal(saved.envelope.version, 10);
+  assert.equal(saved.payload.entries.length, 2);
+
+  // Server hides versions >= 2: the browser has seen 10, so it refuses.
+  for (const k of [...server.files.keys()]) if (!k.endsWith('0000000001.bin')) server.files.delete(k);
+  await store.lock();
+  await assert.rejects(vault.loadForUnlock(), RollbackError);
+});
+
+test('offline unlock uses the encrypted cache', async () => {
+  const { server, vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await store.lock();
+  server.offline = true;
+  const loaded = await vault.loadForUnlock();
+  assert.equal(loaded.source, 'cache');
+  await vault.unlockWithSecurityKey(loaded, RP_ID);
+});
+
+test('second key and revocation', async () => {
+  const { vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const second = enroll();
+  const { envelope } = await vault.addSecurityKeySlot({ ...second, label: 'Key B' });
+  const keySlots = envelope.slots.filter((s) => s.type === 'fido2-prf');
+  assert.equal(keySlots.length, 2);
+  await vault.revokeSlot(keySlots[0].id);
+  await assert.rejects(vault.revokeSlot(keySlots[1].id), /last security key/);
+  const { envelope: env2 } = await vault.replaceRecoveryCode(fmt.newRecoveryCode().bytes);
+  assert.equal(fmt.activeSlots(env2).filter((s) => s.type === 'recovery-code').length, 1);
+});
+
+test('server enforces token-bound origins', async () => {
+  const { client, server } = setup({ origins: [] });
+  await assert.rejects(client.inspectToken('secrets/totp'), (err) => err.status === 403);
+  // Valid token, origin not bound to it → origin_not_bound (design 8.1).
+  assert.equal(server.log.at(-1).result, 'origin_not_bound');
+  // No valid token and an origin no token knows → invalid_origin.
+  const anon = new HomefolderClient({ tenantOrigin: server.tenantOrigin, token: 'tok-wrong-123', fetchImpl: server.fetchAs(EXT_ORIGIN) });
+  await assert.rejects(anon.inspectToken(), (err) => err.status === 403);
+  assert.equal(server.log.at(-1).result, 'invalid_origin');
+  // Bound origin but a different extension:
+  server.addToken('tok-other-123', { folder: 'x/y', operations: ['read'], origins: ['chrome-extension://pppppppppppppppppppppppppppppppp'] });
+  const other = new HomefolderClient({ tenantOrigin: server.tenantOrigin, token: 'tok-good-123', fetchImpl: server.fetchAs('chrome-extension://pppppppppppppppppppppppppppppppp') });
+  await assert.rejects(other.inspectToken(), (err) => err.status === 403 && err.code === 'origin_not_bound');
+});
+
+// ---------------------------------------------------------------- providers
+
+test('provider registry and legacy config', async () => {
+  setExtForTests(fakeExt());
+  assert.deepEqual(PROVIDERS.map((p) => p.id), ['local', 'homefolder']);
+  assert.throws(() => getProvider('dropbox'), /unknown storage provider/);
+  assert.deepEqual(await store.getConfig(), { provider: 'local' });
+  // Saved before providers existed.
+  await fakeSetLocal('tc.config', { tenantOrigin: 'https://me.homefolder.test', folder: 'secrets/totp', token: 'tok-good-123' });
+  assert.equal((await store.getConfig()).provider, 'homefolder');
+  assert.throws(() => homefolder.validateConfig({ provider: 'homefolder', tenantOrigin: 'http://evil.test', folder: 'x', token: 'tok-good-123' }), /https/);
+});
+
+async function fakeSetLocal(key, value) {
+  await ext().storage.local.set({ [key]: value });
+}
+
+async function fakeRemoveLocal(key) {
+  await ext().storage.local.remove(key);
+}
+
+test('homefolder check reports permissions and origin binding', async () => {
+  const { server, config, fetchImpl } = setup();
+  assert.equal((await homefolder.check(config, { origin: EXT_ORIGIN, fetchImpl })).level, 'ok');
+  assert.match((await homefolder.check(config, { origin: 'chrome-extension://pppppppppppppppppppppppppppppppp', fetchImpl })).message, /not bound/);
+  server.addToken('tok-broad-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create', 'modify'], origins: [EXT_ORIGIN] });
+  assert.match((await homefolder.check({ ...config, token: 'tok-broad-123' }, { origin: EXT_ORIGIN, fetchImpl })).message, /more permissions than needed \(modify\)/);
+  server.addToken('tok-narrow-123', { folder: 'secrets/totp', operations: ['list', 'read'], origins: [EXT_ORIGIN] });
+  await assert.rejects(homefolder.check({ ...config, token: 'tok-narrow-123' }, { origin: EXT_ORIGIN, fetchImpl }), /missing permissions on secrets\/totp: create/);
+});
+
+test('local backend: immutable files, conflicts, pruning', async () => {
+  setExtForTests(fakeExt());
+  const backend = local.openBackend({ provider: 'local' });
+  await backend.createFinal('vault.0000000001.bin', utf8('one'));
+  await backend.createFinal('vault.0000000001.bin', utf8('one')); // identical retry is fine
+  await assert.rejects(backend.createFinal('vault.0000000001.bin', utf8('two')), BackendConflictError);
+  for (let v = 2; v <= LOCAL_KEEP_VERSIONS + 3; v++) await backend.createFinal(fmt.filenameForVersion(v), utf8(String(v)));
+  const names = (await backend.list()).sort();
+  assert.equal(names.length, LOCAL_KEEP_VERSIONS);
+  assert.equal(names.at(-1), fmt.filenameForVersion(LOCAL_KEEP_VERSIONS + 3), 'newest version is kept');
+  assert.deepEqual(await backend.read(names.at(-1)), utf8(String(LOCAL_KEEP_VERSIONS + 3)));
+});
+
+test('vault in browser storage: create, edit, lock, unlock', async () => {
+  const { localVault: vault, enroll, server } = setup();
+  const recovery = fmt.newRecoveryCode();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: recovery.bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('GitHub')));
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  assert.equal(loaded.envelope.version, 2);
+  assert.equal((await vault.unlockWithSecurityKey(loaded, RP_ID)).entries[0].issuer, 'GitHub');
+  assert.equal(server.files.size, 0, 'nothing was sent to the cloud');
+});
+
+// ---------------------------------------------------------------- multiple keys
+
+test('several keys at creation, each unlocks; names are shown and renamable', async () => {
+  const { vault, enroll, only } = setup();
+  const blue = enroll('Blue YubiKey');
+  const spare = enroll('Spare key');
+  const touched = [];
+  await vault.createVault({ keys: [blue, spare], recoveryCodeBytes: fmt.newRecoveryCode().bytes, onTouch: (label) => touched.push(label) });
+  assert.deepEqual(touched, ['Blue YubiKey', 'Spare key']);
+
+  for (const key of [blue, spare]) {
+    await store.lock();
+    only(key);
+    const loaded = await vault.loadForUnlock();
+    assert.deepEqual(vault.usableKeySlots(loaded.envelope, RP_ID).map((s) => s.label), ['Blue YubiKey', 'Spare key']);
+    await vault.unlockWithSecurityKey(loaded, RP_ID);
+    const { envelope, session } = await vault.current();
+    assert.equal(envelope.slots.find((s) => s.id === session.slotId).label, key.label, 'the session knows which key opened it');
+  }
+  only();
+
+  const { envelope } = await vault.current();
+  const blueSlot = envelope.slots.find((s) => s.label === 'Blue YubiKey');
+  const renamed = await vault.renameSlot(blueSlot.id, 'Blue key (keychain)');
+  assert.equal(renamed.envelope.slots.find((s) => s.id === blueSlot.id).label, 'Blue key (keychain)');
+  await assert.rejects(vault.renameSlot(blueSlot.id, ''), /key name/);
+  await assert.rejects(vault.renameSlot(blueSlot.id, 'x'.repeat(65)), /key name/);
+
+  // The same physical key cannot be added twice.
+  await assert.rejects(vault.addSecurityKeySlot({ ...blue, label: 'Again' }), /already enrolled/);
+  const third = await vault.addSecurityKeySlot(enroll('Third'));
+  assert.equal(fmt.activeSlots(third.envelope).filter((s) => s.type === 'fido2-prf').length, 3);
+});
+
+// ---------------------------------------------------------------- export / import
+
+test('export, then import into an empty storage and unlock with the recovery code', async () => {
+  const { vault, localVault, enroll } = setup();
+  const recovery = fmt.newRecoveryCode();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: recovery.bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('GitHub')));
+  const { filename, bytes } = await vault.exportFile();
+  const { envelope } = await vault.current();
+  assert.equal(filename, exportFilename(envelope));
+  assert.match(filename, /^touchcode-vault-[A-Za-z0-9_-]{8}-v2\.json$/);
+  assert.ok(!new TextDecoder().decode(bytes).includes('GitHub'), 'export is encrypted');
+
+  await store.lock();
+  const result = await localVault.importEnvelope(parseVaultFile(bytes));
+  assert.deepEqual([result.result, result.version], ['stored', 2]);
+  const loaded = await localVault.loadForUnlock();
+  assert.equal((await localVault.unlockWithRecoveryCode(loaded, recovery.code)).entries[0].issuer, 'GitHub');
+  assert.throws(() => parseVaultFile(utf8('{"not":"a vault"}')), /not a Touchcode vault/);
+});
+
+test('importing an older copy of the same vault merges missing codes', async () => {
+  const { vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('GitHub')));
+  const old = parseVaultFile((await vault.exportFile()).bytes);
+  await vault.mutate('delete', ({ payload }) => {
+    payload.entries = [entry('Other', SECRET2)];
+  });
+  const merged = await vault.importEnvelope(old);
+  assert.deepEqual([merged.result, merged.added], ['merged', 1]);
+  assert.deepEqual((await vault.current()).payload.entries.map((e) => e.issuer).sort(), ['GitHub', 'Other']);
+  assert.equal((await vault.importEnvelope(old)).result, 'unchanged');
+});
+
+test('importing a different vault needs its key or recovery code', async () => {
+  const { vault, localVault, enroll, only } = setup();
+  const otherRecovery = fmt.newRecoveryCode();
+  const otherKey = enroll('Other vault key');
+  await localVault.createVault({ keys: [otherKey], recoveryCodeBytes: otherRecovery.bytes });
+  await localVault.mutate('add', ({ payload }) => payload.entries.push(entry('Foreign', SECRET2), entry('Dup')));
+  const foreign = parseVaultFile((await localVault.exportFile()).bytes);
+
+  const mainKey = enroll('Main key');
+  await vault.createVault({ keys: [mainKey], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('Dup')));
+  only(mainKey); // the other vault's key is not plugged in
+  await assert.rejects(vault.importEnvelope(foreign), ForeignVaultError);
+  await assert.rejects(vault.importEnvelope(foreign, { recoveryCode: fmt.newRecoveryCode().code }), /does not match/);
+  const merged = await vault.importEnvelope(foreign, { recoveryCode: otherRecovery.code });
+  assert.equal(merged.added, 1, 'a code with the same secret is not duplicated');
+  only();
+  // With the other vault's key enrolled in this browser, a touch is enough.
+  await vault.mutate('drop', ({ payload }) => {
+    payload.entries = payload.entries.filter((e) => e.issuer !== 'Foreign');
+  });
+  assert.equal((await vault.importEnvelope(foreign, { rpId: RP_ID })).added, 1);
+});
+
+test('switching storage: copy a newer version of the same vault while locked', async () => {
+  const { vault, localVault, enroll } = setup();
+  await localVault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const v1 = parseVaultFile((await localVault.exportFile()).bytes);
+  await store.lock();
+  // Local -> cloud: the cloud is empty, so the vault is copied as is.
+  assert.equal((await vault.importEnvelope(v1)).result, 'stored');
+  await vault.unlockWithSecurityKey(await vault.loadForUnlock(), RP_ID);
+  await vault.mutate('add in cloud', ({ payload }) => payload.entries.push(entry('Cloud')));
+  const v2 = parseVaultFile((await vault.exportFile()).bytes);
+  await store.lock();
+  // Cloud -> local: local holds version 1 of the same vault, so version 2 is added.
+  assert.deepEqual([(await localVault.importEnvelope(v2)).result, (await localVault.listVersions()).length], ['stored', 2]);
+  // Copying the same or an older version again explains why nothing changed.
+  await assert.rejects(localVault.importEnvelope(v1), /already holds this vault at version 2/);
+  await localVault.unlockWithSecurityKey(await localVault.loadForUnlock(), RP_ID);
+  assert.equal((await localVault.current()).payload.entries[0].issuer, 'Cloud');
+});
+
+test('import never rolls a storage back', async () => {
+  const { localVault, enroll } = setup();
+  await localVault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const v1 = parseVaultFile((await localVault.exportFile()).bytes);
+  await localVault.mutate('v2', ({ payload }) => payload.entries.push(entry('X')));
+  await store.lock();
+  // Local files wiped (e.g. by hand) while the rollback record survives.
+  await fakeRemoveLocal('tc.local.files');
+  await assert.rejects(localVault.importEnvelope(v1), /look like a rollback/);
+});
+
+// ---------------------------------------------------------------- SSH key backup
+
+function hasAge() {
+  try {
+    execFileSync('which', ['age'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('SSH key backup: age decrypts a code that unlocks the vault; revocable', { skip: !hasAge() && 'age CLI not installed' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tc-sshslot-'));
+  try {
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-C', 'alice@laptop', '-f', join(dir, 'id')]);
+    const pub = readFileSync(join(dir, 'id.pub'), 'utf8');
+    const { vault, enroll } = setup();
+    await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+    await vault.mutate('add', ({ payload }) => payload.entries.push(entry('GitHub')));
+    const { slot, envelope } = await vault.addSshKeySlot(pub);
+    assert.equal(slot.label, 'alice@laptop', 'named after the key comment by default');
+    assert.equal(slot.ssh_key, pub.split(' ').slice(0, 2).join(' '));
+    assert.ok(!envelope.slots.some((s) => s.ssh_key?.includes('alice')), 'the key comment is not stored with the key');
+    await assert.rejects(vault.addSshKeySlot(pub, 'again'), /already backs up/);
+
+    // Offline recovery from an exported file, with nothing but jq-like extraction and age.
+    const exported = JSON.parse(new TextDecoder().decode((await vault.exportFile()).bytes));
+    writeFileSync(join(dir, 'backup.age'), exported.slots.find((s) => s.type === 'ssh-age').age);
+    const code = execFileSync('age', ['-d', '-i', join(dir, 'id'), join(dir, 'backup.age')], { encoding: 'utf8' });
+    assert.match(code, /^([A-Z2-7]{4}-){12}[A-Z2-7]{4}\n$/);
+
+    await store.lock();
+    const loaded = await vault.loadForUnlock();
+    assert.equal((await vault.unlockWithRecoveryCode(loaded, code)).entries[0].issuer, 'GitHub');
+    const { session } = await vault.current();
+    assert.equal(session.slotId, slot.id, 'the session knows the SSH backup opened it');
+
+    await vault.revokeSlot(slot.id);
+    await store.lock();
+    await assert.rejects(vault.unlockWithRecoveryCode(await vault.loadForUnlock(), code), /does not match/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('SSH key backup refuses unsupported keys and checks slots', async () => {
+  const { vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await assert.rejects(vault.addSshKeySlot('ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY= me'), /cannot encrypt to ecdsa/);
+  await assert.rejects(vault.addSshKeySlot('not a key'), /OpenSSH public key/);
+  const { slot } = await vault.addSshKeySlot('ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGRB0ZoV2r9QOJ1pbbSBCz2X0mVmJx1oLCCv2RdnzvUm', 'Laptop key');
+  assert.equal(slot.label, 'Laptop key');
+  assert.throws(() => fmt.validateSlot({ ...slot, ssh_key: `${slot.ssh_key} comment` }), /without a comment/);
+  assert.throws(() => fmt.validateSlot({ ...slot, age: 'plain text' }), /slot.age/);
+});
+
+// ---------------------------------------------------------------- bulk import
+
+// Shape of a LastPass Authenticator export, as in Bitwarden Authenticator's importer tests.
+function lastPassExport(accounts) {
+  const base = { issuerName: '', originalIssuerName: '', userName: '', originalUserName: '', pushNotification: false, timeStep: 30, digits: 6, creationTimestamp: 1234567890, isFavorite: false, algorithm: 'SHA1', folderData: null, backupInfo: null };
+  return utf8(JSON.stringify({
+    deviceId: 'device-123', deviceSecret: 'secret-456', localDeviceId: 'local-789', deviceName: 'My Device', version: 1,
+    accounts: accounts.map((a, i) => ({ ...base, accountID: `account-${i}`, ...a })),
+    folders: [],
+  }));
+}
+
+test('LastPass Authenticator export parsing', () => {
+  const { importer, items, skipped } = parseAuthenticatorExport(lastPassExport([
+    { issuerName: 'GitHub', originalIssuerName: 'GitHub', userName: 'alice', originalUserName: 'alice', secret: 'JBSWY3DPEHPK3PXP' },
+    // Renamed in the app: the edited names win.
+    { issuerName: 'Work mail', originalIssuerName: 'Google', userName: '', originalUserName: 'a@corp.example', secret: 'kruh s4za nfzs ayja orsx g5ba onsw g4tf', algorithm: 'sha256', digits: 8, timeStep: 60 },
+    { issuerName: 'LastPass', pushNotification: true, secret: '' },
+    { issuerName: 'Legacy', secret: 'JBSWY3DPEHPK3PXP', algorithm: 'MD5' },
+  ]));
+  assert.equal(importer.id, 'lastpass');
+  assert.deepEqual(items.map((i) => [i.issuer, i.account, i.secret, i.algorithm, i.digits, i.period]), [
+    ['GitHub', 'alice', 'JBSWY3DPEHPK3PXP', 'SHA1', 6, 30],
+    ['Work mail', 'a@corp.example', 'KRUHS4ZANFZSAYJAORSXG5BAONSWG4TF', 'SHA256', 8, 60],
+  ]);
+  assert.deepEqual(skipped.map((s) => s.name), ['LastPass', 'Legacy']);
+  assert.match(skipped[0].reason, /push-notification/);
+  assert.match(skipped[1].reason, /MD5/);
+  assert.throws(() => parseAuthenticatorExport(utf8('not json')), /not JSON/);
+  assert.throws(() => parseAuthenticatorExport(utf8('{"entries":[]}')), /not a supported export.*LastPass Authenticator/);
+});
+
+test('bulk add saves one version and skips codes already in the vault', async () => {
+  const { vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('GitHub')));
+  const { items } = parseAuthenticatorExport(lastPassExport([
+    { issuerName: 'GitHub', secret: 'JBSWY3DPEHPK3PXP' },
+    { issuerName: 'Other', secret: SECRET2 },
+  ]));
+  const result = await vault.addEntries(items.map((i) => newEntry({ ...i, domains: i.issuer === 'Other' ? ['other.example'] : [] })));
+  assert.deepEqual(result, { added: 1, duplicates: 1 });
+  const { envelope, payload } = await vault.current();
+  assert.equal(envelope.version, 3);
+  assert.deepEqual(payload.entries.map((e) => [e.issuer, e.domains]), [['GitHub', ['github.com']], ['Other', ['other.example']]]);
+  assert.deepEqual(await vault.addEntries([newEntry({ issuer: 'Again', secret: SECRET2 })]), { added: 0, duplicates: 1 });
+  assert.equal((await vault.current()).envelope.version, 3, 'nothing new, nothing saved');
+});
+
+// ---------------------------------------------------------------- Firefox relying party
+
+test('Firefox uses a reserved domain it can claim as the WebAuthn relying party', async () => {
+  const { currentRpId, requestKeyAccess, FIREFOX_RP_ID, FIREFOX_RP_ORIGIN_PATTERN } = await import('../src/lib/webauthn.js');
+  const saved = globalThis.location;
+  const requests = [];
+  try {
+    globalThis.location = { protocol: 'moz-extension:', hostname: '3f0c1a52-7d4e-4b8a-9c1e-6a2b5d8f0e17', origin: 'moz-extension://3f0c1a52-7d4e-4b8a-9c1e-6a2b5d8f0e17' };
+    // Firefox requires a dotted domain that is not a public suffix (ExtensionCanClaimRpId).
+    assert.equal(currentRpId(), 'touchcode.invalid');
+    assert.match(FIREFOX_RP_ID, /^[a-z0-9-]+\.invalid$/);
+    setExtForTests({ permissions: { request: async (p) => (requests.push(p), requests.length === 1) } });
+    await requestKeyAccess();
+    assert.deepEqual(requests[0], { origins: [FIREFOX_RP_ORIGIN_PATTERN] });
+    await assert.rejects(requestKeyAccess(), /needs Touchcode to have access to touchcode\.invalid/);
+
+    globalThis.location = { protocol: 'chrome-extension:', hostname: RP_ID, origin: EXT_ORIGIN };
+    assert.equal(currentRpId(), RP_ID, 'Chrome keeps the extension ID');
+    await requestKeyAccess(); // no permission needed in Chrome
+    assert.equal(requests.length, 2);
+  } finally {
+    globalThis.location = saved;
+  }
+});
+
+// ---------------------------------------------------------------- vault size
+
+test('a large vault saves and reads back; an unreadable newer version is reported, not rolled back over', async () => {
+  const { localVault: vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  // Bulk imports made vaults past the old 8192-character payload limit unreadable.
+  const many = Array.from({ length: 300 }, (_, i) => newEntry({ issuer: `Issuer ${i}`, account: `user${i}@example.com`, secret: base32Encode(new Uint8Array(nodeRandom(20))), domains: [`issuer${i}.com`] }));
+  assert.deepEqual(await vault.addEntries(many), { added: 300, duplicates: 0 });
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  assert.equal((await vault.unlockWithSecurityKey(loaded, RP_ID)).entries.length, 300);
+
+  // The newest version becomes unparseable (as the oversized ones were): say
+  // so, instead of claiming newer versions were hidden.
+  await vault.mutate('v3', ({ payload }) => payload.entries.push(entry('Newest', SECRET2)));
+  const files = (await ext().storage.local.get('tc.local.files'))['tc.local.files'];
+  files[fmt.filenameForVersion(3)] = Buffer.from('{"format":"touchcode-vault","format_version":99}').toString('base64');
+  await ext().storage.local.set({ 'tc.local.files': files });
+  await assert.rejects(vault.refresh(), (err) => {
+    assert.ok(err instanceof UnreadableVersionError && err instanceof RollbackError);
+    assert.match(err.message, /version 3 is in the storage, but this browser cannot read it \(unsupported vault format version\)/);
+    assert.match(err.message, /Refusing to fall back to version 2/);
+    return true;
+  });
+});
+
+test('import domain guesses: name + .com, existing domains kept, no guess when unsure', () => {
+  assert.equal(suggestDomain('GitHub'), 'github.com');
+  assert.equal(suggestDomain('Bank of America'), 'bankofamerica.com');
+  assert.equal(suggestDomain('AT&T'), 'att.com');
+  assert.equal(suggestDomain('accounts.google.com'), 'accounts.google.com');
+  for (const name of ['', '  ', '-bad-', 'Ünïcode', undefined]) assert.equal(suggestDomain(name), '', `no guess for ${JSON.stringify(name)}`);
+});
+
+// ---------------------------------------------------------------- auto-lock
+
+test('saving postpones the auto-lock; an expired session is never revived', async () => {
+  const { vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const session = () => ext().storage.session.get('tc.session').then((o) => o['tc.session']);
+  const setUntil = async (unlockedUntil) => ext().storage.session.set({ 'tc.session': { ...(await session()), unlockedUntil } });
+  const autoLock = (await store.getSettings()).autoLockMinutes * 60_000;
+
+  await setUntil(Date.now() + 5_000); // about to lock
+  await vault.mutate('edit domains', ({ payload }) => payload.entries.push(entry('GitHub')));
+  assert.ok((await session()).unlockedUntil > Date.now() + autoLock - 5_000, 'a save restarts the countdown');
+
+  await setUntil(Date.now() + 5_000);
+  assert.equal(await store.touchSession(), true);
+  assert.ok((await session()).unlockedUntil > Date.now() + autoLock - 5_000);
+
+  await setUntil(Date.now() - 1);
+  assert.equal(await store.touchSession(), false);
+  assert.equal(await store.getSession(), null, 'expired stays locked');
+  await assert.rejects(vault.mutate('late', () => {}), /locked/);
+});
+
+test('codes take a touch every time: opening for codes never unlocks the settings session', async () => {
+  const { vault, enroll } = setup();
+  const recovery = fmt.newRecoveryCode();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: recovery.bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('GitHub')));
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  assert.equal((await vault.openWithSecurityKey(loaded, RP_ID)).entries[0].issuer, 'GitHub');
+  assert.equal(await store.getSession(), null);
+  assert.equal((await vault.openWithRecoveryCode(loaded, recovery.code)).entries[0].issuer, 'GitHub');
+  assert.equal(await store.getSession(), null);
+  await assert.rejects(vault.current(), /locked/);
+  assert.equal((await store.getCache()).version, 2, 'the encrypted cache is still refreshed for offline use');
+  assert.equal(store.DEFAULT_SETTINGS.autoLockMinutes, 15);
+});

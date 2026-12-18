@@ -1,0 +1,111 @@
+# Touchcode
+
+*Rolling codes at a touch.*
+
+A browser extension for Chrome/Edge and Firefox that generates two-factor (TOTP) codes from an **end-to-end encrypted vault**. The vault is unlocked with **FIDO2 fingerprint security keys**, using the WebAuthn PRF extension (CTAP2 `hmac-secret`).
+
+- **Every code takes a touch.** The toolbar button asks for your fingerprint each time; the decrypted vault lives only in that small window until it closes.
+- Codes are filled **only on the domains you bind them to**, so a phishing site gets nothing.
+- Enroll **several security keys**, such as an everyday key and a spare, and name each one. A recovery code opens the vault if every key is lost, and so can an **SSH key backup**: a code encrypted to your SSH public key with [age](https://age-encryption.org).
+- The vault lives **in the browser** by default. Optionally, a **cloud storage provider** keeps it in sync across browsers and backed up. Homefolder is the first provider, and more can be added ([`docs/STORAGE-PROVIDERS.md`](docs/STORAGE-PROVIDERS.md)).
+- **Export** the whole encrypted vault to a file, and **import** it into another browser or provider. Providers and files only ever hold ciphertext.
+- **Add codes** from a QR image (file or pasted screenshot), the webcam, an `otpauth://` link or the secret itself. **Bulk import** codes from other authenticator apps' export files, starting with LastPass Authenticator.
+
+## Contents
+
+| Path | What |
+|---|---|
+| `docs/VAULT-FORMAT.md` | Encrypted vault file format v1, export files and import rules |
+| `docs/STORAGE-PROVIDERS.md` | Provider and backend contract, and how to add Dropbox, Google Drive, etc. |
+| `extension/src/` | Extension source (plain ES modules; the only third-party code is jsQR, below) |
+| `extension/src/vendor/jsqr/` | [jsQR](https://github.com/cozmo/jsQR) 1.4.0, Apache-2.0, unmodified. Reads QR codes where the browser has no `BarcodeDetector` (Firefox, Chrome on Linux and Windows). It runs only in a Web Worker (`qr-worker.js`), which has no extension APIs, and `build.mjs` refuses to build if its SHA-256 changes. |
+| `extension/src/providers/` | Storage providers: `local.js` (browser storage), `homefolder/` |
+| `extension/build.mjs` | Builds `dist/chrome` and `dist/firefox` and their zips |
+| `extension/tests/unit.test.mjs` | Unit tests: RFC 6238 vectors, crypto, providers, vault service, import/export, SSH backups, bulk import |
+| `extension/tests/qr.test.mjs` | The QR worker and jsQR, on the QR codes in `tests/fixtures/` |
+| `extension/tests/age.test.mjs` | age encryption to SSH keys, checked against Node's crypto and the real `age` and `ssh-keygen` tools |
+| `extension/tests/e2e/run.mjs` | Real Chromium + virtual FIDO2 key with PRF + fake Homefolder over HTTP |
+| `extension/tests/fake-homefolder.mjs` | Fake tenant that implements Homefolder's origin and CORS rules |
+
+## Build and test
+
+```sh
+cd extension
+npm test           # unit tests (Node 20+)
+npm run build      # dist/chrome, dist/firefox, zips; prints the Chrome extension ID
+npm run test:e2e   # needs Playwright + Chromium; TC_E2E_VERBOSE=1 for full logs
+```
+
+## Install
+
+- **Chrome / Edge:** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked", and pick `extension/dist/chrome`. The manifest pins the ID, so an origin bound to a provider token stays stable: `chrome-extension://lkjkaekmepablccpneilchmeihgmolfn`. `npm run build` prints it again. `chrome-public-key.txt` defines it, so keep that file.
+- **Firefox (128+):** open `about:debugging`, then "This Firefox", then "Load Temporary Add-on", and pick `extension/dist/firefox/manifest.json`. A permanent install needs AMO signing. Firefox gives each install a random `moz-extension://<uuid>` origin, which the vault page shows. Each install gets its own token.
+
+## First run
+
+1. The vault page opens automatically, with storage set to **This browser**.
+2. **Create vault:**
+   1. Name your key, for example "Blue YubiKey", and enroll it (touch 1). Repeat for a spare key if you have one.
+   2. Write down the recovery code and confirm its last group.
+   3. Create the vault: touch each key once more.
+3. **Add codes.** Press **Add code** and choose how:
+   - **QR image:** pick a screenshot of the site's QR code, or paste one with Ctrl+V.
+   - **Webcam:** hold the QR code (for example on your phone) up to the camera.
+   - **otpauth:// link:** paste it.
+   - **Secret:** type the base32 secret.
+
+   Then check the domains where the code may be filled. They are guessed from the issuer as *name*.com.
+4. **Use it.** Click the toolbar button and touch any enrolled key. On a matching site, press **Fill**. You can also click any code to copy it. The window closes after a fill or copy, or after two minutes, and the next code takes another touch.
+
+### Cloud sync and backup (optional)
+
+At the bottom of the vault page, open **Cloud sync and backup** and choose **Connect to Homefolder**. The extension opens Homefolder's approval page with a public token link asking for `list`, `read` and `create` on `secrets/totp`, bound to this extension's origin. The link carries `name`, `authorization_details` ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)), `origins`, `redirect_uri` and `state`. After you approve, the token comes back through `identity.launchWebAuthFlow`. If Homefolder shows the token instead, use **Paste a token manually**.
+
+After connecting, the extension offers to copy your vault there. **Stop using Homefolder** offers to copy the newest version back into the browser.
+
+**On another browser:** connect the same provider, unlock with the recovery code, then **Add security key**. Security keys work only in the browser install that enrolled them, so each browser enrolls its own.
+
+### SSH key backup
+
+Under **Keys**, choose **Add an SSH key backup** and paste a public key, such as `~/.ssh/id_ed25519.pub` (`ssh-ed25519` or `ssh-rsa`). Touchcode stores a new code in the vault, encrypted to that key in the age format. Only the public key is needed.
+
+To use it, open the locked vault page, choose **Get the code from an SSH key backup**, download the file, and run `age -d -i ~/.ssh/id_ed25519 touchcode-ssh-backup-<name>.age` on a computer that has the private key. Enter the printed code where the recovery code goes. Without the extension, `docs/VAULT-FORMAT.md` shows how to pull the same file out of an export with `jq`.
+
+### Import from another authenticator app
+
+Press **Bulk import** and pick the export file. Supported: LastPass Authenticator's "export accounts to file" JSON. Its field names come from Bitwarden Authenticator's open-source importer, not from a real LastPass file; report any real export that doesn't parse. Review the list and the domains where each code may be filled, and import. Domains are guessed as the name plus `.com`, since LastPass Authenticator keeps no domains; clear one to make that code copy-only. Codes without domains can be copied but not filled. Codes already in the vault and LastPass push-only accounts are skipped. The export file holds your secrets unencrypted, so delete it afterwards. More apps can be added in `extension/src/lib/importers/`.
+
+### Export and import
+
+**Export encrypted vault** downloads the newest version as `touchcode-vault-<id>-v<N>.json`. On a fresh browser or an empty provider, **import an exported vault file** stores it unchanged, and you unlock it with the recovery code. Importing into an unlocked vault adds the codes it's missing, from an older copy of the same vault or from another vault (after its recovery code).
+
+## Security model
+
+| Threat | Outcome |
+|---|---|
+| Cloud provider or the account is compromised | Attacker gets ciphertext only. On Homefolder every version is immutable, and junk files are skipped. |
+| An old version is served to hide newer ones | Detected: each browser refuses versions older than the newest it has verified in that location. |
+| Token stolen by a website or another extension | Useless: the Homefolder token is bound to this extension's origin. |
+| Lookalike phishing site | No Fill offered, and the fill script re-checks the page's hostname before typing. |
+| Lost security key | Unlock with another key or the recovery code, then revoke the lost key's slot. Delete old versions and exported files if needed (see VAULT-FORMAT rule 4). |
+| Exported file stolen | Ciphertext only. It opens with the vault's keys, recovery code or SSH key backups as of the export, including slots revoked later. |
+| SSH private key stolen | Opens the vault, like the recovery code: revoke that SSH key backup. Only one key's backup is affected. |
+| Malware on the computer | **Not covered.** While the vault page is unlocked, the data key sits in `storage.session` (memory only). That auto-lock defaults to 15 minutes and restarts on every change. The codes window never uses it: it decrypts with its own touch and keeps the result in its own memory. |
+
+### Known limitations
+
+- **Revocation is forward-only.** A revoked slot can still open versions, and exports, written before the revocation.
+- **Key names are visible to the provider.** They are in the authenticated but unencrypted header, so the unlock screen can show them.
+- **Browser storage is per profile.** Removing the extension deletes a vault stored only in the browser. Export it, or connect a provider.
+- **Copied codes stay on the clipboard.** Extensions can't reliably clear it after the codes window closes, so prefer Fill.
+- **Firefox is only partly verified.** The Firefox build passes `web-ext lint` with 0 errors. Its two warnings concern `data_collection_permissions`, which Firefox versions older than 140 ignore. Firefox uses `touchcode.invalid` as the WebAuthn relying party ID and asks for access to it the first time a key is used (see VAULT-FORMAT). Any other Firefox extension with access to that name, or to all sites, could also ask your key for a vault's PRF output, though still only with your fingerprint. Only Chromium went through the end-to-end test. In Firefox, the codes window asks for the key straight away only once Touchcode has access to `touchcode.invalid`; until then, press **Use security key**.
+- **The webcam** needs the browser's camera permission for the extension. Chrome and Firefox ask the first time.
+
+## Logging
+
+Every module logs through `src/lib/log.js` with a timestamp, level and namespace. The default level is `debug`, and you can change it under Settings on the vault page. Logs never contain secrets, data keys, PRF outputs, recovery codes or tokens: only IDs, versions, counts and HTTP statuses with provider request IDs. Assertions (`src/lib/assert.js`) stop on any broken invariant and include context.
+
+Where to read the logs:
+- **Codes window:** right-click in it, then Inspect.
+- **Vault page:** DevTools on that tab.
+- **Chrome service worker:** `chrome://extensions`, then "service worker".
