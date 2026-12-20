@@ -1,0 +1,96 @@
+# Unit tests and end-to-end tests in Chromium and Firefox.
+# Runs on GitHub Actions and on Gitea Actions (which reads .github/workflows
+# when there is no .gitea/workflows).
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PLAYWRIGHT_VERSION: 1.66.1
+
+defaults:
+  run:
+    working-directory: extension
+
+jobs:
+  unit:
+    name: Unit tests (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      # age and ssh-keygen let the SSH backup tests check interop with the real tools.
+      - name: Install age and ssh-keygen
+        run: ../.github/scripts/apt-install.sh age openssh-client
+      - run: npm test
+
+  e2e-chromium:
+    name: E2E (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install age, ssh-keygen and zip
+        run: ../.github/scripts/apt-install.sh age openssh-client zip
+      # Kept out of package.json so the extension itself has no dependencies.
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --no-save "playwright@${PLAYWRIGHT_VERSION}"
+          npx playwright install --with-deps chromium
+      - run: npm run test:e2e
+
+  e2e-firefox:
+    name: E2E (Firefox, latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install zip, curl, jq and Firefox's libraries
+        run: ../.github/scripts/apt-install.sh zip curl jq xz-utils bzip2 libgtk-3-0 libasound2t64 libdbus-glib-1-2 libx11-xcb1
+      - name: Download Firefox (latest release) and geckodriver
+        working-directory: ${{ runner.temp }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL -o firefox.tar "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=en-US"
+          mkdir firefox-dist && tar -xf firefox.tar -C firefox-dist
+          echo "FIREFOX=$PWD/firefox-dist/firefox/firefox" >> "$GITHUB_ENV"
+          "$PWD/firefox-dist/firefox/firefox" --version
+
+          # geckodriver, checked against the SHA-256 digest GitHub lists for the release asset.
+          release=$(curl -fsSL ${GH_TOKEN:+-H "Authorization: Bearer $GH_TOKEN"} https://api.github.com/repos/mozilla/geckodriver/releases/latest)
+          asset=$(echo "$release" | jq -c '.assets[] | select(.name | test("linux64\\.tar\\.gz$"))')
+          url=$(echo "$asset" | jq -r .browser_download_url)
+          digest=$(echo "$asset" | jq -r '.digest // empty' | sed 's/^sha256://')
+          test -n "$digest" || { echo "no digest published for $url"; exit 1; }
+          curl -fsSL -o geckodriver.tar.gz "$url"
+          echo "$digest  geckodriver.tar.gz" | sha256sum -c -
+          tar -xzf geckodriver.tar.gz
+          echo "GECKODRIVER=$PWD/geckodriver" >> "$GITHUB_ENV"
+          "$PWD/geckodriver" --version | head -1
+      - run: node build.mjs
+      - run: node tests/e2e/firefox.mjs

@@ -6,6 +6,8 @@
 //     fake Homefolder (token-bound origins and CORS over HTTP) and back
 //   - adds codes from a QR image and from a fake webcam showing a QR code
 //   - checks that the codes window takes a touch every time it opens
+//   - starts with site access withheld, so the first key is browser-only, then
+//     restores it and registers that key for every browser
 // Run: npm run test:e2e   (TC_E2E_VERBOSE=1 for browser console + server logs)
 import { createRequire } from 'node:module';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -62,6 +64,17 @@ try {
   const extId = new URL(worker.url()).host;
   assert.equal(extId, ids.chromeId, 'manifest key must pin the extension ID');
   step(`extension loaded with pinned ID ${extId}`);
+
+  // Withhold the extension's site access as a person can on chrome://extensions,
+  // like a version without access to the shared relying party.
+  const sharedHosts = ['https://touchcode.invalid/*'];
+  const hasSharedAccess = () => worker.evaluate((origins) => chrome.permissions.contains({ origins }), sharedHosts);
+  const admin = await context.newPage();
+  await admin.goto('chrome://extensions/');
+  const setSiteAccess = (hostAccess) => admin.evaluate(([extensionId, access]) => chrome.developerPrivate.updateExtensionConfiguration({ extensionId, hostAccess: access }), [extId, hostAccess]);
+  assert.equal(await hasSharedAccess(), true, 'granted at install');
+  await setSiteAccess('ON_CLICK');
+  assert.equal(await hasSharedAccess(), false);
 
   const page = await context.newPage();
   page.on('console', (m) => (verbose || m.type() === 'error') && console.log(`  [browser ${m.type()}] ${m.text()}`));
@@ -129,6 +142,8 @@ try {
   assert.ok(await page.locator('#add-panel').isHidden(), 'add options close after saving');
   assert.equal(await page.inputValue('#add-uri'), '', 'the secret is cleared');
   const codeButton = page.locator('#codes .code').first();
+  assert.equal(await codeButton.textContent(), '••• •••', 'codes on the settings page start hidden');
+  await codeButton.click();
   await page.waitForFunction(() => /^\d{3} \d{3}$/.test(document.querySelector('#codes .code')?.textContent ?? ''));
   const shown = (await codeButton.textContent()).replace(' ', '');
   const now = Date.now();
@@ -141,11 +156,29 @@ try {
   await page.click('#slots button.rename');
   await waitStatus(/renamed/);
   assert.match(await page.textContent('#slots'), /Blue key/);
+  assert.equal(await page.textContent('#slots tr[data-slot-type="fido2-prf"] td:nth-child(3)'), 'this browser only', 'without the shared relying party the key is browser-only');
+  assert.match(await page.textContent('#keys-access'), /no site access to touchcode\.invalid/);
   step('key renamed');
+
+  // 4b. Site access restored: register the browser-only key for every browser.
+  await setSiteAccess('ON_ALL_SITES');
+  assert.equal(await hasSharedAccess(), true);
+  await page.click('#slots button.share');
+  await waitStatus(/now works in Chrome, Edge and Firefox/);
+  const scopes = await page.locator('#slots tr[data-slot-type="fido2-prf"] td:nth-child(3)').allTextContents();
+  assert.deepEqual(scopes, ['this browser only', 'any browser']);
+  assert.equal(await page.locator('#slots button.share').count(), 0, 'no second offer once shared');
+  assert.ok(await page.locator('#keys-access').isHidden(), 'no access warning once access is back');
+  await page.click('#lock');
+  await page.locator('#v-locked').waitFor({ state: 'visible' });
+  assert.match(await page.textContent('#locked-keys'), /^Keys enrolled in this browser: “Blue key”\.$/);
+  await page.click('#unlock-key');
+  await page.locator('#v-unlocked').waitFor({ state: 'visible' });
+  step('with access back, the browser-only key was registered for every browser and unlocks');
 
   // 5. Export the encrypted vault.
   const [download] = await Promise.all([page.waitForEvent('download'), page.click('#export')]);
-  assert.match(download.suggestedFilename(), /^touchcode-vault-[A-Za-z0-9_-]{8}-v3\.json$/);
+  assert.match(download.suggestedFilename(), /^touchcode-vault-[A-Za-z0-9_-]{8}-v4\.json$/);
   const exported = readFileSync(await download.path());
   const exportedText = exported.toString('utf8');
   assert.equal(JSON.parse(exportedText).format, 'touchcode-vault');
@@ -158,11 +191,11 @@ try {
   await page.fill('#homefolder-manual-tenantOrigin', server.tenantOrigin);
   await page.fill('#homefolder-manual-token', TOKEN);
   await page.click('#homefolder-manual-submit');
-  assert.match(await waitStatus(/Copied vault version/), /Connected.*Copied vault version 3/);
+  assert.match(await waitStatus(/Copied vault version/), /Connected.*Copied vault version 4/);
   await page.locator('#v-locked').waitFor({ state: 'visible' });
   assert.equal(await page.textContent('#storage-name'), 'Homefolder');
   assert.match(await page.textContent('#storage-summary'), /on, using Homefolder/);
-  assert.ok(dialogs.some((d) => /Copy the vault \(version 3\) to Homefolder/.test(d)));
+  assert.ok(dialogs.some((d) => /Copy the vault \(version 4\) to Homefolder/.test(d)));
   assert.ok(server.log.some((l) => l.method === 'OPTIONS' && l.result === 'preflight_ok'), 'browser sent a CORS preflight that the server accepted');
   assert.match(await page.textContent('#locked-keys'), /Blue key/);
   step('vault copied to Homefolder; CORS preflight from the extension origin accepted');
@@ -189,6 +222,10 @@ try {
     const before = await signCount();
     await page.goto(`chrome-extension://${extId}/codes.html`);
     await page.locator('#codes').waitFor({ state: 'visible' });
+    // No site to match here, so no code is shown, or even rendered, until asked for.
+    assert.match(await page.textContent('#no-match'), /not a website/);
+    assert.equal(await page.locator('.code').count(), 0, 'other codes stay hidden by default');
+    await page.click('#show-all');
     await page.waitForFunction(() => /^\d{3} \d{3}$/.test(document.querySelector('#list .code')?.textContent ?? ''));
     assert.equal(await signCount(), before + 1, `opening ${round} used the key once`);
   }
@@ -214,7 +251,7 @@ try {
 
   // 11. What the server stored: immutable, append-only, no plaintext.
   const files = [...server.files.entries()];
-  assert.deepEqual(files.map(([k]) => k), ['secrets/totp/vault.0000000003.bin']);
+  assert.deepEqual(files.map(([k]) => k), ['secrets/totp/vault.0000000004.bin']);
   assert.ok(files.every(([, f]) => f.final), 'all versions are Final');
   for (const [name, f] of files) {
     const text = new TextDecoder().decode(f.bytes);
@@ -224,6 +261,17 @@ try {
   step(`server holds ${files.length} immutable encrypted version(s), no plaintext`);
 
   // 12. A code from the webcam in Homefolder, then back to browser storage, taking the newer version along.
+  // The domain guess follows the link as it is typed, and stops once the domains are edited.
+  await page.click('#add-open');
+  await page.click('#add-panel [data-method="uri"]');
+  await page.fill('#add-uri', qrSecond.text.replace('issuer=Second', 'issuer=Sec'));
+  assert.equal(await page.inputValue('#add-domains'), 'sec.com');
+  await page.fill('#add-uri', qrSecond.text);
+  assert.equal(await page.inputValue('#add-domains'), 'second.com');
+  await page.fill('#add-domains', 'mine.example');
+  await page.fill('#add-uri', qrSecond.text.replace('issuer=Second', 'issuer=Other'));
+  assert.equal(await page.inputValue('#add-domains'), 'mine.example', 'an edited domain is kept');
+  await page.click('#add-cancel');
   await page.click('#add-open');
   await page.click('#add-panel [data-method="webcam"]');
   await waitStatus(/QR code read: Second/);
@@ -233,14 +281,20 @@ try {
   await page.click('#add');
   await waitStatus(/Added Second/);
   await openStorage();
-  assert.ok(server.files.has('secrets/totp/vault.0000000004.bin'));
+  assert.ok(server.files.has('secrets/totp/vault.0000000005.bin'));
   await page.click('#storage-disconnect');
-  assert.match(await waitStatus(/Copied vault version|not copied/), /Copied vault version 4/);
+  assert.match(await waitStatus(/Copied vault version|not copied/), /Copied vault version 5/);
   await page.locator('#v-locked').waitFor({ state: 'visible' });
   assert.equal(await page.textContent('#storage-name'), 'This browser');
   await page.click('#unlock-key');
   await page.locator('#v-unlocked').waitFor({ state: 'visible' });
   assert.equal(await page.locator('#codes .code-row').count(), 2);
+  const codeTexts = () => page.locator('#codes .code').allTextContents();
+  assert.deepEqual(await codeTexts(), ['••• •••', '••• •••'], 'hidden again after unlocking');
+  await page.click('#toggle-codes');
+  await page.waitForFunction(() => [...document.querySelectorAll('#codes .code')].every((c) => /^\d{3} \d{3}$/.test(c.textContent)));
+  await page.click('#toggle-codes');
+  assert.deepEqual(await codeTexts(), ['••• •••', '••• •••'], 'Hide all codes hides them again');
   step('code added from the webcam; moved back to browser storage with the newer version from Homefolder');
 
   // 13. SSH key backup: only the public key goes in; age and the private key get the code back out.

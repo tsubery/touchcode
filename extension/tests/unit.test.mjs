@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHmac, randomBytes as nodeRandom } from 'node:crypto';
+import { createHash, createHmac, randomBytes as nodeRandom } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -439,7 +439,7 @@ test('importing a different vault needs its key or recovery code', async () => {
   await vault.mutate('drop', ({ payload }) => {
     payload.entries = payload.entries.filter((e) => e.issuer !== 'Foreign');
   });
-  assert.equal((await vault.importEnvelope(foreign, { rpId: RP_ID })).added, 1);
+  assert.equal((await vault.importEnvelope(foreign, { rpIds: [RP_ID] })).added, 1);
 });
 
 test('switching storage: copy a newer version of the same vault while locked', async () => {
@@ -579,27 +579,97 @@ test('bulk add saves one version and skips codes already in the vault', async ()
 
 // ---------------------------------------------------------------- Firefox relying party
 
-test('Firefox uses a reserved domain it can claim as the WebAuthn relying party', async () => {
-  const { currentRpId, requestKeyAccess, FIREFOX_RP_ID, FIREFOX_RP_ORIGIN_PATTERN } = await import('../src/lib/webauthn.js');
+test('both browsers prefer a shared reserved domain as the WebAuthn relying party', async () => {
+  const { localRpIds, ownRpId, requestKeyAccess, SHARED_RP_ID, SHARED_RP_ORIGIN_PATTERN } = await import('../src/lib/webauthn.js');
   const saved = globalThis.location;
   const requests = [];
   try {
-    globalThis.location = { protocol: 'moz-extension:', hostname: '3f0c1a52-7d4e-4b8a-9c1e-6a2b5d8f0e17', origin: 'moz-extension://3f0c1a52-7d4e-4b8a-9c1e-6a2b5d8f0e17' };
-    // Firefox requires a dotted domain that is not a public suffix (ExtensionCanClaimRpId).
-    assert.equal(currentRpId(), 'touchcode.invalid');
-    assert.match(FIREFOX_RP_ID, /^[a-z0-9-]+\.invalid$/);
-    setExtForTests({ permissions: { request: async (p) => (requests.push(p), requests.length === 1) } });
-    await requestKeyAccess();
-    assert.deepEqual(requests[0], { origins: [FIREFOX_RP_ORIGIN_PATTERN] });
-    await assert.rejects(requestKeyAccess(), /needs Touchcode to have access to touchcode\.invalid/);
-
+    assert.match(SHARED_RP_ID, /^[a-z0-9-]+\.invalid$/);
+    globalThis.location = { protocol: 'moz-extension:', hostname: FF_HOST, origin: `moz-extension://${FF_HOST}` };
+    assert.deepEqual(localRpIds(), ['touchcode.invalid', FF_HOST]);
+    assert.equal(ownRpId(), FF_HOST);
     globalThis.location = { protocol: 'chrome-extension:', hostname: RP_ID, origin: EXT_ORIGIN };
-    assert.equal(currentRpId(), RP_ID, 'Chrome keeps the extension ID');
-    await requestKeyAccess(); // no permission needed in Chrome
-    assert.equal(requests.length, 2);
+    assert.deepEqual(localRpIds(), ['touchcode.invalid', RP_ID], 'Chrome falls back to the extension ID');
+
+    const checks = [];
+    setExtForTests({ permissions: { request: async (p) => (requests.push(p), requests.length === 1), contains: async (p) => (checks.push(p), false) } });
+    assert.equal(await requestKeyAccess(), false, 'Chrome only checks: a person who withheld site access is not asked on every touch');
+    assert.deepEqual([requests.length, checks], [0, [{ origins: [SHARED_RP_ORIGIN_PATTERN] }]]);
+    globalThis.location = { protocol: 'moz-extension:', hostname: FF_HOST, origin: `moz-extension://${FF_HOST}` };
+    assert.equal(await requestKeyAccess(), true, 'Firefox asks');
+    assert.deepEqual(requests[0], { origins: [SHARED_RP_ORIGIN_PATTERN] });
+    assert.equal(await requestKeyAccess(), false, 'refused access is not an error: keys fall back to this browser only');
   } finally {
     globalThis.location = saved;
   }
+});
+
+const FF_HOST = '3f0c1a52-7d4e-4b8a-9c1e-6a2b5d8f0e17';
+
+// A browser that refuses some relying party IDs up front, as Firefox before 150 does.
+async function withFakeWebauthn(refused, fn) {
+  const saved = { location: globalThis.location, pkc: globalThis.PublicKeyCredential, credentials: Object.getOwnPropertyDescriptor(navigator, 'credentials') };
+  const calls = [];
+  const authData = async (rpId) => {
+    const data = new Uint8Array(37);
+    data.set(new Uint8Array(createHash('sha256').update(rpId).digest()));
+    data[32] = 0x05; // user present and verified
+    return data;
+  };
+  const insecure = () => Object.assign(new Error('The operation is insecure.'), { name: 'SecurityError' });
+  globalThis.location = { protocol: 'moz-extension:', hostname: FF_HOST, origin: `moz-extension://${FF_HOST}` };
+  globalThis.PublicKeyCredential = function PublicKeyCredential() {};
+  Object.defineProperty(navigator, 'credentials', {
+    configurable: true,
+    value: {
+      create: async ({ publicKey }) => {
+        calls.push(['create', publicKey.rp.id]);
+        if (refused.includes(publicKey.rp.id)) throw insecure();
+        const data = await authData(publicKey.rp.id);
+        return { rawId: new Uint8Array([1, 2, 3]).buffer, getClientExtensionResults: () => ({ prf: { enabled: true } }), response: { getAuthenticatorData: () => data.buffer } };
+      },
+      get: async ({ publicKey }) => {
+        calls.push(['get', publicKey.rpId]);
+        if (refused.includes(publicKey.rpId)) throw insecure();
+        const id = publicKey.allowCredentials[0].id;
+        return { rawId: id.buffer.slice(id.byteOffset, id.byteOffset + id.byteLength), getClientExtensionResults: () => ({ prf: { results: { first: new Uint8Array(32).fill(7).buffer } } }), response: { authenticatorData: (await authData(publicKey.rpId)).buffer } };
+      },
+    },
+  });
+  try {
+    return await fn(calls);
+  } finally {
+    globalThis.location = saved.location;
+    globalThis.PublicKeyCredential = saved.pkc;
+    if (saved.credentials) Object.defineProperty(navigator, 'credentials', saved.credentials);
+    else delete navigator.credentials;
+  }
+}
+
+test('older Firefox: enrolling falls back to the install host, and unlocking finds slots of either kind', async () => {
+  const { enrollSecurityKey, evaluatePrf } = await import('../src/lib/webauthn.js');
+  await withFakeWebauthn(['touchcode.invalid'], async (calls) => {
+    const key = await enrollSecurityKey({ label: 'Old Firefox key' });
+    assert.equal(key.rpId, FF_HOST);
+    assert.deepEqual(calls, [['create', 'touchcode.invalid'], ['create', FF_HOST]]);
+    const slot = (rpId, id) => ({ id, rp_id: rpId, credential_id: toBase64Url(new Uint8Array([id.length])), prf_salt: toBase64Url(new Uint8Array(32)) });
+    calls.length = 0;
+    // A slot made by a newer Firefox comes first, is refused, then the install's own slot answers.
+    const { slot: used } = await evaluatePrf([slot(FF_HOST, 'own'), slot('touchcode.invalid', 'synced')]);
+    assert.equal(used.id, 'own');
+    assert.deepEqual(calls, [['get', 'touchcode.invalid'], ['get', FF_HOST]]);
+  });
+  await withFakeWebauthn([], async (calls) => {
+    assert.equal((await enrollSecurityKey({ label: 'New Firefox key' })).rpId, 'touchcode.invalid');
+    assert.deepEqual(calls, [['create', 'touchcode.invalid']]);
+  });
+  await withFakeWebauthn(['touchcode.invalid'], async (calls) => {
+    await assert.rejects(enrollSecurityKey({ label: 'x', rpIds: ['touchcode.invalid'] }), { name: 'SecurityError' }, 'registering for other browsers does not fall back');
+    assert.deepEqual(calls, [['create', 'touchcode.invalid']]);
+  });
+  await withFakeWebauthn(['touchcode.invalid', FF_HOST], async () => {
+    await assert.rejects(enrollSecurityKey({ label: 'x' }), { name: 'SecurityError' }, 'the last refusal is reported');
+  });
 });
 
 // ---------------------------------------------------------------- vault size
@@ -673,4 +743,22 @@ test('codes take a touch every time: opening for codes never unlocks the setting
   await assert.rejects(vault.current(), /locked/);
   assert.equal((await store.getCache()).version, 2, 'the encrypted cache is still refreshed for offline use');
   assert.equal(store.DEFAULT_SETTINGS.autoLockMinutes, 15);
+});
+
+test('a browser-only key registered again for every browser: other browsers unlock with the shared slot', async () => {
+  const { vault, enroll } = setup();
+  const own = enroll('Blue key'); // rpId RP_ID: this Chrome's own ID
+  await vault.createVault({ keys: [own], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('GitHub')));
+  const otherBrowser = ['touchcode.invalid', 'firefox-install-uuid'];
+  assert.equal(vault.usableKeySlots((await vault.current()).envelope, otherBrowser).length, 0, 'another browser cannot use it yet');
+
+  await vault.addSecurityKeySlot({ ...enroll('Blue key'), rpId: 'touchcode.invalid' });
+  const { envelope } = await vault.current();
+  assert.deepEqual(envelope.slots.filter((s) => s.type === 'fido2-prf').map((s) => [s.label, s.rp_id]), [['Blue key', RP_ID], ['Blue key', 'touchcode.invalid']]);
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  assert.deepEqual(vault.usableKeySlots(loaded.envelope, otherBrowser).map((s) => s.rp_id), ['touchcode.invalid']);
+  assert.equal((await vault.openWithSecurityKey(loaded, otherBrowser)).entries[0].issuer, 'GitHub');
+  assert.equal(vault.usableKeySlots(loaded.envelope, ['touchcode.invalid', RP_ID]).length, 2, 'both slots still work here');
 });

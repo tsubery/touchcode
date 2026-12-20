@@ -9,7 +9,7 @@ import { $, el, show, setStatus, busy, renderCodeList } from './lib/ui.js';
 import { eligibleTabHostname, entryMatchesHostname } from './lib/domain.js';
 import { fillInTab } from './lib/fill.js';
 import { displayName } from './lib/otpauth.js';
-import { currentRpId, explainWebauthnError, hasKeyAccess, requestKeyAccess } from './lib/webauthn.js';
+import { explainWebauthnError, localRpIds, requestKeyAccess } from './lib/webauthn.js';
 import { NoVaultError } from './lib/vault-service.js';
 
 const log = createLogger('codes');
@@ -32,7 +32,7 @@ function showCodes(entries, tab) {
   show($('#touch'), false);
   show($('#codes'));
   setTimeout(() => window.close(), OPEN_MS);
-  $('#list').addEventListener('click', (e) => {
+  $('#codes').addEventListener('click', (e) => {
     if (e.target.closest('.code')) setTimeout(() => window.close(), COPIED_CLOSE_MS);
   });
   const hostname = eligibleTabHostname(tab?.url);
@@ -49,6 +49,10 @@ function showCodes(entries, tab) {
     setStatus(status, result.reason === 'no_field' ? 'No code field found on the page. Click the field and try again, or copy the code.' : 'That page is not one of this code’s domains.', 'warn');
     return false;
   };
+  // Codes for other sites are not even rendered until asked for, so they are
+  // not on screen (or in a screenshot) while filling this one.
+  const others = live.filter((e) => !matches.includes(e));
+  let showAll = false;
   let stops = [];
   const render = () => {
     stops.forEach((s) => s());
@@ -61,13 +65,30 @@ function showCodes(entries, tab) {
         actions: (entry, code) => el('button', { class: 'primary', onclick: (e) => busy(e.currentTarget, status, () => fill(entry, code)) }, 'Fill'),
       }));
     }
+    if (!showAll) return;
     const query = $('#search').value.trim().toLowerCase();
-    const rest = live.filter((e) => !matches.includes(e) && (!query || displayName(e).toLowerCase().includes(query) || e.domains.some((d) => d.includes(query))));
-    stops.push(renderCodeList($('#list'), rest, { emptyText: matches.length ? '' : 'No codes. Add some in Manage.' }));
+    const rest = others.filter((e) => !query || displayName(e).toLowerCase().includes(query) || e.domains.some((d) => d.includes(query)));
+    stops.push(renderCodeList($('#list'), rest, { emptyText: query ? 'No code matches the search.' : '' }));
   };
+  if (!live.length) {
+    $('#no-match').textContent = 'No codes yet. Add some in Manage.';
+  } else if (!matches.length) {
+    $('#no-match').textContent = hostname ? `No code is set up for ${hostname}.` : 'This tab is not a website a code can be filled on.';
+  }
+  show($('#no-match'), !matches.length);
+  $('#show-all').textContent = matches.length ? `Show other codes (${others.length})` : `Show all codes (${others.length})`;
+  show($('#show-all'), others.length > 0);
+  $('#show-all').addEventListener('click', () => {
+    showAll = true;
+    log.info('showing all codes', { count: others.length });
+    show($('#show-all'), false);
+    show($('#all'));
+    render();
+    $('#search').focus();
+  });
   $('#search').addEventListener('input', render);
   render();
-  $(matches.length ? '#matches button.primary' : '#search')?.focus();
+  $(matches.length ? '#matches button.primary' : '#show-all')?.focus();
 }
 
 async function main() {
@@ -85,8 +106,8 @@ async function main() {
     return;
   }
   if (loaded.source === 'cache') setStatus(status, 'Offline: using the cached copy of the vault.', 'warn');
-  const rpId = currentRpId();
-  const slots = ctx.vault.usableKeySlots(loaded.envelope, rpId);
+  const rpIds = localRpIds();
+  const slots = ctx.vault.usableKeySlots(loaded.envelope, rpIds);
   show($('#touch'));
   show($('#touch-key'), slots.length > 0);
   $('#touch-prompt').textContent = slots.length
@@ -96,7 +117,7 @@ async function main() {
   let opened = false;
   const withKey = async () => {
     try {
-      const payload = await ctx.vault.openWithSecurityKey(loaded, rpId);
+      const payload = await ctx.vault.openWithSecurityKey(loaded, rpIds);
       opened = true;
       showCodes(payload.entries, tab);
     } catch (err) {
@@ -120,10 +141,9 @@ async function main() {
   );
   if (!slots.length) return;
   $('#touch-key').focus();
-  // Ask for the touch straight away; the button is there if this is cancelled.
-  if (await hasKeyAccess()) {
-    busy($('#touch-key'), status, () => (opened ? null : withKey()));
-  }
+  // Ask for the touch straight away; the button is there if this is cancelled
+  // or needs access to be granted first.
+  busy($('#touch-key'), status, () => (opened ? null : withKey()));
 }
 
 main().catch((err) => {

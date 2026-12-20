@@ -9,7 +9,7 @@ import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
-import { FIREFOX_RP_ORIGIN_PATTERN } from './src/lib/webauthn.js';
+import { SHARED_RP_ORIGIN_PATTERN } from './src/lib/webauthn.js';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const src = join(root, 'src');
@@ -87,10 +87,13 @@ const common = {
   // No default_popup: the toolbar button opens the codes window (background.js).
   action: { default_title: 'Touchcode: get a code', default_icon: Object.fromEntries(ICON_SIZES.map((s) => [String(s), `icons/icon-${s}.png`])) },
   options_ui: { page: 'vault.html', open_in_tab: true },
-  // No host permissions: cloud providers are called over CORS from the
-  // extension origin (Homefolder binds its token to that origin). A provider
-  // without CORS needs its API host added here. activeTab+scripting only for Fill.
+  // Cloud providers are called over CORS from the extension origin (Homefolder
+  // binds its token to that origin); a provider without CORS needs its API host
+  // added here. activeTab+scripting only for Fill.
   permissions: ['storage', 'alarms', 'activeTab', 'scripting', 'identity'],
+  // Only a reserved name that never resolves: it lets keys use the shared
+  // WebAuthn relying party ID (see SHARED_RP_ID in src/lib/webauthn.js).
+  host_permissions: [SHARED_RP_ORIGIN_PATTERN],
   content_security_policy: { extension_pages: "script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" },
 };
 
@@ -103,9 +106,6 @@ const manifests = {
   },
   firefox: {
     ...common,
-    // Firefox lets the extension use its WebAuthn relying party ID only with
-    // host permission for it (see FIREFOX_RP_ID).
-    host_permissions: [FIREFOX_RP_ORIGIN_PATTERN],
     background: { scripts: ['background.js'], type: 'module' },
     browser_specific_settings: {
       gecko: { id: 'touchcode@tsubery.github.io', strict_min_version: '128.0', data_collection_permissions: { required: ['none'] } },

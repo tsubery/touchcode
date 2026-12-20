@@ -71,6 +71,10 @@
         <p class="muted small" id="v-meta"></p>
         <div class="row"><button id="refresh">Sync</button><button id="lock">Lock</button></div>
       </div>
+      <div class="row" style="justify-content: space-between">
+        <p class="small muted" id="codes-hint" style="margin:0">Codes are hidden. Click one to show it; click a shown code to copy it.</p>
+        <button id="toggle-codes">Show all codes</button>
+      </div>
       <div id="codes"></div>
 
       <div class="row" style="margin-top:14px">
@@ -127,7 +131,8 @@
       </div>
 
       <h2 style="margin-top:18px">Keys</h2>
-      <p class="small muted">A security key works only in the browser where it was enrolled. Enroll each key you want to use here; names are stored with the vault so every browser shows them.</p>
+      <p class="small muted">Keys are registered so that Chrome, Edge and Firefox 150 or newer can all unlock with them. A key marked “this browser only” was registered by an older version or browser: press <strong>Use in other browsers</strong> next to it, here where it works, and touch it twice. Names are stored with the vault, so every browser shows them.</p>
+      <p class="small status warn" id="keys-access" hidden></p>
       <table><thead><tr><th>Name</th><th>Type</th><th>Where</th><th>Added</th><th></th></tr></thead><tbody id="slots"></tbody></table>
       <div class="row" style="margin-top:10px">
         <input id="newkey-label" placeholder="Name for the new key, e.g. Backup YubiKey" maxlength="64" style="flex:1">

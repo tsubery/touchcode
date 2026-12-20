@@ -6,7 +6,7 @@ import { $, el, show, setStatus, busy, renderCodeList } from './lib/ui.js';
 import { cloudProviders } from './providers/index.js';
 import { ForeignVaultError, NoVaultError, parseVaultFile, validateKeyName } from './lib/vault-service.js';
 import { activeSlots, newRecoveryCode, parseEnvelope } from './lib/vault-format.js';
-import { currentRpId, enrollSecurityKey, explainWebauthnError, requestKeyAccess } from './lib/webauthn.js';
+import { SHARED_RP_ID, enrollSecurityKey, hasKeyAccess, localRpIds, ownRpId, explainWebauthnError, requestKeyAccess } from './lib/webauthn.js';
 import { displayName, newEntry, normalizeSecret, parseOtpauthUri } from './lib/otpauth.js';
 import { normalizeDomain, suggestDomain } from './lib/domain.js';
 import { assert } from './lib/assert.js';
@@ -20,6 +20,7 @@ const status = $('#status');
 let ctx = null;
 let loaded = null; // { envelope, filename, source } for the locked view
 let stopCodes = () => {};
+let allShown = false;
 
 // Wraps WebAuthn DOMExceptions in readable messages.
 async function withKey(fn) {
@@ -164,8 +165,9 @@ async function stopUsingProvider() {
 
 // ---------------------------------------------------------------- vault
 
+// A key made usable in other browsers has two slots with the same name.
 function keyNames(slots) {
-  return slots.map((s) => `“${s.label}”`).join(', ');
+  return [...new Set(slots.map((s) => s.label))].map((l) => `“${l}”`).join(', ');
 }
 
 async function renderVault() {
@@ -185,6 +187,7 @@ async function renderVault() {
   // Locked, possibly by the auto-lock: drop any secrets being added or reviewed.
   closeAdd();
   closeBulk();
+  allShown = false;
   try {
     loaded = await ctx.vault.loadForUnlock();
   } catch (err) {
@@ -196,7 +199,7 @@ async function renderVault() {
     throw err;
   }
   $('#locked-version').textContent = String(loaded.envelope.version);
-  const usable = ctx.vault.usableKeySlots(loaded.envelope, currentRpId());
+  const usable = ctx.vault.usableKeySlots(loaded.envelope, localRpIds());
   show($('#unlock-key'), usable.length > 0);
   $('#locked-keys').textContent = usable.length ? `Keys enrolled in this browser: ${keyNames(usable)}.` : '';
   if (!usable.length) setStatus(status, 'No security key is enrolled for this browser yet. Unlock with the recovery code, then add this browser’s key.', 'warn');
@@ -225,7 +228,9 @@ async function renderUnlocked({ envelope, payload, session }) {
   const usedSlot = envelope.slots.find((s) => s.id === session.slotId);
   $('#v-meta').textContent = `Version ${envelope.version}, saved ${payload.saved_at ?? envelope.created_at} by ${payload.saved_by ?? 'unknown'}. ${payload.entries.length} code(s).${usedSlot ? ` Unlocked with “${usedSlot.label}”.` : ''}`;
   const entries = payload.entries.filter((e) => !e.deleted).sort((a, b) => displayName(a).localeCompare(displayName(b)));
+  // Hidden until asked for, so the page can be open (or shared on screen) without showing codes.
   stopCodes = renderCodeList($('#codes'), entries, {
+    concealed: true,
     emptyText: 'No codes yet. Use Add code or Bulk import.',
     actions: (entry) => [
       el('span', { class: 'pill', title: 'Domains where this code may be filled' }, entry.domains.join(', ') || 'no domains'),
@@ -234,12 +239,20 @@ async function renderUnlocked({ envelope, payload, session }) {
     ],
   });
 
-  const rpId = currentRpId();
+  // "Show all" lasts until the vault locks, across redraws after edits.
+  $('#toggle-codes').textContent = allShown ? 'Hide all codes' : 'Show all codes';
+  if (allShown) stopCodes.revealAll(true);
+  show($('#codes-hint'), entries.length > 0);
+  show($('#toggle-codes'), entries.length > 0);
+
+  const shared = await hasKeyAccess();
+  $('#keys-access').textContent = shared ? '' : `Touchcode has no site access to ${SHARED_RP_ID}, the reserved name that lets one key work in every browser, so new keys work only in this browser. Allow it in the extension's site access settings.`;
+  show($('#keys-access'), !shared);
   const tbody = $('#slots');
   tbody.replaceChildren();
   const revoked = new Set(envelope.revoked_slot_ids);
   const where = async (slot) => {
-    if (slot.type === 'fido2-prf') return slot.rp_id === rpId ? 'this browser' : el('code', {}, slot.rp_id);
+    if (slot.type === 'fido2-prf') return keyScope(slot);
     if (slot.type === 'ssh-age') return el('code', {}, await fingerprintOf(slot));
     return 'anywhere';
   };
@@ -253,6 +266,7 @@ async function renderUnlocked({ envelope, payload, session }) {
         el('td', { class: 'small' }, await where(slot)),
         el('td', { class: 'small muted' }, slot.created_at.slice(0, 10)),
         el('td', {},
+          manageable && canShare(slot, envelope) ? el('button', { class: 'share', title: 'Register this key so other browsers can unlock with it too', onclick: (e) => keyAction(e, () => shareKey(slot)) }, 'Use in other browsers') : null,
           manageable ? el('button', { class: 'rename', onclick: () => busy(null, status, () => renameSlot(slot)) }, 'Rename') : null,
           manageable ? el('button', { class: 'danger', onclick: () => busy(null, status, () => revokeSlot(slot)) }, 'Revoke') : null,
         ),
@@ -284,6 +298,32 @@ async function deleteEntry(entry) {
     payload.entries = payload.entries.filter((e) => e.id !== entry.id);
   });
   setStatus(status, `Deleted. Older vault versions in ${ctx.provider.name} and exported files still contain it.`, 'ok');
+  await renderVault();
+}
+
+function keyScope(slot) {
+  if (slot.rp_id === SHARED_RP_ID) return 'any browser';
+  if (slot.rp_id === ownRpId()) return 'this browser only';
+  return el('span', { title: slot.rp_id }, 'another browser only');
+}
+
+// A key enrolled for this browser's own ID, with no shared copy of the same name yet.
+function canShare(slot, envelope) {
+  return slot.type === 'fido2-prf' && slot.rp_id === ownRpId() && !activeSlots(envelope).some((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID && s.label === slot.label);
+}
+
+// Registers the same physical key again under the shared relying party ID, so
+// every browser that allows that ID can unlock with it. The vault is unlocked
+// here, which is what lets a slot be added. The browser-only slot stays: two
+// credentials of one key cannot be linked, so nothing proves the person touched
+// the same key, and revoking automatically could lock out the key they meant.
+async function shareKey(slot) {
+  const { envelope } = await ctx.vault.current();
+  const shared = activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID).map((s) => s.credential_id);
+  setStatus(status, `Touch “${slot.label}” to register it for other browsers, then once more to add it to the vault.`, 'info');
+  const key = await withKey(() => enrollSecurityKey({ label: slot.label, excludeCredentialIds: shared, rpIds: [SHARED_RP_ID] }));
+  await withKey(() => ctx.vault.addSecurityKeySlot(key));
+  setStatus(status, `“${slot.label}” now works in Chrome, Edge and Firefox 150 or newer, wherever this vault is opened. Its “this browser only” entry still works; revoke it if you like.`, 'ok');
   await renderVault();
 }
 
@@ -327,6 +367,7 @@ function openAdd() {
 function closeAdd() {
   stopCamera();
   for (const id of ADD_FIELDS) $(id).value = '';
+  lastGuess = '';
   togglePanel('#add-panel', false);
 }
 
@@ -341,10 +382,15 @@ function selectAddMethod(method) {
   }
 }
 
-// Suggests a domain from the issuer when none was entered yet.
+// Suggests a domain from the issuer, and keeps it in step with the issuer
+// until the person edits the domains themselves.
+let lastGuess = '';
 function guessDomains(issuer) {
   const domains = $('#add-domains');
-  if (!domains.value.trim()) domains.value = suggestDomain(issuer ?? '');
+  const current = domains.value.trim();
+  if (current && current !== lastGuess) return;
+  lastGuess = suggestDomain(issuer ?? '');
+  domains.value = lastGuess;
 }
 
 function useScannedUri(text) {
@@ -525,7 +571,7 @@ async function addKey() {
   const label = validateKeyName($('#newkey-label').value.trim() || `${browserLabel()} key`);
   const { envelope } = await ctx.vault.current();
   assert(!activeSlots(envelope).some((s) => s.label === label), `A key named “${label}” already exists. Give this one its own name.`);
-  const enrolledHere = ctx.vault.usableKeySlots(envelope, currentRpId()).map((s) => s.credential_id);
+  const enrolledHere = ctx.vault.usableKeySlots(envelope, localRpIds()).map((s) => s.credential_id);
   const key = await withKey(() => enrollSecurityKey({ label, excludeCredentialIds: enrolledHere }));
   setStatus(status, `Touch “${label}” once more to add it to the vault.`, 'info');
   await withKey(() => ctx.vault.addSecurityKeySlot(key));
@@ -573,7 +619,7 @@ async function importVault(input) {
   log.info('importing vault file', { version: envelope.version, bytes: file.size });
   let result;
   try {
-    result = await withKey(() => ctx.vault.importEnvelope(envelope, { rpId: currentRpId() }));
+    result = await withKey(() => ctx.vault.importEnvelope(envelope, { rpIds: localRpIds() }));
   } catch (err) {
     if (!(err instanceof ForeignVaultError)) throw err;
     const code = prompt('This file is a different vault. Enter its recovery code to add its codes to this vault:');
@@ -687,21 +733,23 @@ function on(id, fn) {
   $(id).addEventListener('click', (e) => busy(e.currentTarget, status, fn));
 }
 
-// For buttons that touch a security key: asks for Firefox's permission while
-// the click still counts as user input, before anything else awaits.
-function onKey(id, fn) {
-  $(id).addEventListener('click', (e) => {
-    const access = requestKeyAccess();
-    busy(e.currentTarget, status, async () => {
-      await access;
-      return fn();
-    });
+// For buttons that touch a security key: asks for access to the shared relying
+// party while the click still counts as user input, before anything else awaits.
+function keyAction(event, fn) {
+  const access = requestKeyAccess();
+  return busy(event.currentTarget, status, async () => {
+    await access;
+    return fn();
   });
+}
+
+function onKey(id, fn) {
+  $(id).addEventListener('click', (e) => keyAction(e, fn));
 }
 
 async function main() {
   await store.initLogging();
-  log.info('vault page loaded', { origin: location.origin, rpId: currentRpId() });
+  log.info('vault page loaded', { origin: location.origin, rpIds: localRpIds() });
   renderProviderForms();
   on('#storage-test', async () => {
     const result = await ctx.provider.check(ctx.config, providerEnv());
@@ -711,7 +759,7 @@ async function main() {
   onKey('#create-enroll', createEnroll);
   onKey('#create-finish', createFinish);
   onKey('#unlock-key', async () => {
-    await withKey(() => ctx.vault.unlockWithSecurityKey(loaded, currentRpId()));
+    await withKey(() => ctx.vault.unlockWithSecurityKey(loaded, localRpIds()));
     setStatus(status, 'Unlocked.', 'ok');
     await renderVault();
   });
@@ -737,14 +785,14 @@ async function main() {
     tab.addEventListener('click', () => selectAddMethod(tab.dataset.method));
   }
   $('#cam-retry').addEventListener('click', () => selectAddMethod('webcam'));
-  $('#add-uri').addEventListener('change', () => {
+  $('#add-uri').addEventListener('input', () => {
     try {
       guessDomains(parseOtpauthUri($('#add-uri').value.trim()).issuer);
     } catch {
       // Reported when the code is saved.
     }
   });
-  $('#add-issuer').addEventListener('change', (e) => guessDomains(e.target.value));
+  $('#add-issuer').addEventListener('input', (e) => guessDomains(e.target.value));
   document.addEventListener('paste', (e) => {
     const image = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'));
     if (!image || !panelOpen('#add-panel') || e.target.closest?.('input, textarea')) return;
@@ -756,6 +804,11 @@ async function main() {
     if (document.hidden && camera) cameraFailed('Camera paused while this tab was hidden.');
   });
   on('#add', addCode);
+  $('#toggle-codes').addEventListener('click', () => {
+    allShown = !allShown;
+    $('#toggle-codes').textContent = allShown ? 'Hide all codes' : 'Show all codes';
+    stopCodes.revealAll?.(allShown);
+  });
   onKey('#add-key', addKey);
   on('#new-recovery', replaceRecovery);
   on('#export', exportVault);

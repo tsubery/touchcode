@@ -63,19 +63,34 @@ export async function busy(button, statusNode, fn) {
 }
 
 // Renders a live list of codes. Returns a stop() function.
-// options.actions(entry, code) may return extra nodes (e.g. a Fill button).
-export function renderCodeList(container, entries, { actions, emptyText = 'No codes yet.' } = {}) {
+// options.actions(entry, code) may return extra nodes (e.g. a Fill button);
+// code is null while the row's code is hidden.
+// options.concealed: codes start hidden and are not even computed; clicking one
+// shows it, and stop.revealAll(on) shows or hides them all.
+export function renderCodeList(container, entries, { actions, emptyText = 'No codes yet.', concealed = false } = {}) {
   container.replaceChildren();
+  const stop = () => {
+    stopped = true;
+  };
+  stop.revealAll = () => {};
+  let stopped = false;
   if (entries.length === 0) {
     container.append(el('p', { class: 'muted' }, emptyText));
-    return () => {};
+    return stop;
   }
   const decoded = new Map(entries.map((e) => [e.id, base32Decode(e.secret)]));
   const rows = entries.map((entry) => {
-    const codeNode = el('button', { class: 'code', title: 'Copy code', 'aria-label': `Copy code for ${displayName(entry)}` }, '------');
+    const codeNode = el('button', { class: 'code' }, '------');
     const timer = el('span', { class: 'timer' });
     const extra = el('span', { class: 'row-actions' });
+    const row = { entry, codeNode, timer, extra, lastCounter: null, revealed: !concealed, painted: null };
     codeNode.addEventListener('click', async () => {
+      if (!row.revealed) {
+        row.revealed = true;
+        log.info('showing code', { entry: entry.id });
+        await paint();
+        return;
+      }
       const code = codeNode.dataset.code;
       if (!code) return;
       await navigator.clipboard.writeText(code);
@@ -83,21 +98,44 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
       setTimeout(() => codeNode.classList.remove('copied'), 800);
       log.info('copied code', { entry: entry.id });
     });
-    const row = el(
-      'div',
-      { class: 'code-row', dataset: { entryId: entry.id } },
-      el('div', { class: 'who' }, el('strong', {}, entry.issuer || entry.account), entry.issuer && entry.account ? el('span', { class: 'muted' }, entry.account) : null),
-      codeNode,
-      timer,
-      extra,
+    container.append(
+      el(
+        'div',
+        { class: 'code-row', dataset: { entryId: entry.id } },
+        el('div', { class: 'who' }, el('strong', {}, entry.issuer || entry.account), entry.issuer && entry.account ? el('span', { class: 'muted' }, entry.account) : null),
+        codeNode,
+        timer,
+        extra,
+      ),
     );
-    container.append(row);
-    return { entry, codeNode, timer, extra, lastCounter: null };
+    return row;
   });
 
-  let stopped = false;
-  const tick = async () => {
+  const setActions = (r, code) => {
+    if (actions) r.extra.replaceChildren(...[actions(r.entry, code)].flat().filter(Boolean));
+  };
+  const hide = (r) => {
+    r.painted = 'hidden';
+    r.lastCounter = null;
+    delete r.codeNode.dataset.code;
+    r.codeNode.textContent = '••• •••';
+    r.codeNode.title = 'Show code';
+    r.codeNode.setAttribute('aria-label', `Show code for ${displayName(r.entry)}`);
+    r.timer.textContent = '';
+    r.timer.classList.remove('low');
+    setActions(r, null);
+  };
+  async function paint() {
     for (const r of rows) {
+      if (!r.revealed) {
+        if (r.painted !== 'hidden') hide(r);
+        continue;
+      }
+      if (r.painted !== 'shown') {
+        r.painted = 'shown';
+        r.codeNode.title = 'Copy code';
+        r.codeNode.setAttribute('aria-label', `Copy code for ${displayName(r.entry)}`);
+      }
       try {
         const { code, counter, remainingSeconds } = await totp(decoded.get(r.entry.id), r.entry);
         r.timer.textContent = `${remainingSeconds}s`;
@@ -106,17 +144,22 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
           r.lastCounter = counter;
           r.codeNode.dataset.code = code;
           r.codeNode.textContent = code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
-          if (actions) r.extra.replaceChildren(...[actions(r.entry, code)].flat().filter(Boolean));
+          setActions(r, code);
         }
       } catch (err) {
         r.codeNode.textContent = 'error';
         log.error('code generation failed', { entry: r.entry.id, error: err.message });
       }
     }
+  }
+  const tick = async () => {
+    await paint();
     if (!stopped) setTimeout(tick, 1000 - (Date.now() % 1000) + 5);
   };
   tick();
-  return () => {
-    stopped = true;
+  stop.revealAll = (on) => {
+    for (const r of rows) r.revealed = on;
+    return paint();
   };
+  return stop;
 }

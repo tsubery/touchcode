@@ -25,6 +25,7 @@ A browser extension for Chrome/Edge and Firefox that generates two-factor (TOTP)
 | `extension/tests/qr.test.mjs` | The QR worker and jsQR, on the QR codes in `tests/fixtures/` |
 | `extension/tests/age.test.mjs` | age encryption to SSH keys, checked against Node's crypto and the real `age` and `ssh-keygen` tools |
 | `extension/tests/e2e/run.mjs` | Real Chromium + virtual FIDO2 key with PRF + fake Homefolder over HTTP |
+| `extension/tests/e2e/firefox.mjs` | Real Firefox through geckodriver + WebDriver virtual key with PRF |
 | `extension/tests/fake-homefolder.mjs` | Fake tenant that implements Homefolder's origin and CORS rules |
 
 ## Build and test
@@ -34,6 +35,8 @@ cd extension
 npm test           # unit tests (Node 20+)
 npm run build      # dist/chrome, dist/firefox, zips; prints the Chrome extension ID
 npm run test:e2e   # needs Playwright + Chromium; TC_E2E_VERBOSE=1 for full logs
+npm run build && GECKODRIVER=/path/to/geckodriver node tests/e2e/firefox.mjs
+                   # Firefox; for Ubuntu's snap Firefox add GECKO_PROFILE_ROOT=~/snap/firefox/common/tmp
 ```
 
 ## Install
@@ -55,7 +58,7 @@ npm run test:e2e   # needs Playwright + Chromium; TC_E2E_VERBOSE=1 for full logs
    - **Secret:** type the base32 secret.
 
    Then check the domains where the code may be filled. They are guessed from the issuer as *name*.com.
-4. **Use it.** Click the toolbar button and touch any enrolled key. On a matching site, press **Fill**. You can also click any code to copy it. The window closes after a fill or copy, or after two minutes, and the next code takes another touch.
+4. **Use it.** Click the toolbar button and touch any enrolled key. Only the codes for the current site are shown: press **Fill**, or click the code to copy it. Codes for other sites stay hidden, and aren't even rendered, until you press **Show other codes**. The window closes after a fill or copy, or after two minutes, and the next code takes another touch.
 
 ### Cloud sync and backup (optional)
 
@@ -63,7 +66,13 @@ At the bottom of the vault page, open **Cloud sync and backup** and choose **Con
 
 After connecting, the extension offers to copy your vault there. **Stop using Homefolder** offers to copy the newest version back into the browser.
 
-**On another browser:** connect the same provider, unlock with the recovery code, then **Add security key**. Security keys work only in the browser install that enrolled them, so each browser enrolls its own.
+**On another browser:** connect the same provider (or import an exported file), then unlock with your key. Keys are registered under a shared name, `touchcode.invalid`, that Chrome, Edge and Firefox 150 or newer all accept, so one enrollment works in all of them.
+
+A key shown as **this browser only** in the Keys table was enrolled by an earlier version or by Firefox before 150, under that browser's own ID. Open the vault in a browser where that key works and press **Use in other browsers** next to it. Touch the key twice and it then works everywhere else too. The browser-only entry stays, since Touchcode can't tell for sure that you touched the same key; revoke it if you like.
+
+Otherwise, a browser that can't use any of the vault's keys (Firefox before 150, or Chrome with Touchcode's site access withheld) needs the recovery code or an SSH key backup once, then **Add security key**.
+
+Unlocking first is unavoidable: adding a key means encrypting the vault's data key for the new key, and only an unlocked vault has the data key. That is also what stops someone who can write to your storage from adding their own key.
 
 ### SSH key backup
 
@@ -98,7 +107,8 @@ Press **Bulk import** and pick the export file. Supported: LastPass Authenticato
 - **Key names are visible to the provider.** They are in the authenticated but unencrypted header, so the unlock screen can show them.
 - **Browser storage is per profile.** Removing the extension deletes a vault stored only in the browser. Export it, or connect a provider.
 - **Copied codes stay on the clipboard.** Extensions can't reliably clear it after the codes window closes, so prefer Fill.
-- **Firefox is only partly verified.** The Firefox build passes `web-ext lint` with 0 errors. Its two warnings concern `data_collection_permissions`, which Firefox versions older than 140 ignore. Firefox uses `touchcode.invalid` as the WebAuthn relying party ID and asks for access to it the first time a key is used (see VAULT-FORMAT). Any other Firefox extension with access to that name, or to all sites, could also ask your key for a vault's PRF output, though still only with your fingerprint. Only Chromium went through the end-to-end test. In Firefox, the codes window asks for the key straight away only once Touchcode has access to `touchcode.invalid`; until then, press **Use security key**.
+- **One key name for every browser.** Keys are enrolled for `touchcode.invalid` (see VAULT-FORMAT). That needs host permission for that one reserved name: Chrome lists it at install as access to touchcode.invalid, and Firefox may ask the first time a key is used. Any other extension with access to that name, or to all sites, could also ask your key for a vault's PRF output, though still only with your fingerprint and the vault's key IDs and salts.
+- **Firefox: use version 150 or newer.** Older Firefox (tested: 147) only lets an extension use its own per-install address, so keys enrolled there work only in that install. A temporary add-on (about:debugging) gets a new address each time Firefox starts, so its keys stop working after a restart, and you need the recovery code. Both end-to-end tests pass, in Chromium and in Firefox 147 (`tests/e2e/firefox.mjs`). The Firefox build passes `web-ext lint` with 0 errors. Its two warnings concern `data_collection_permissions`, which Firefox versions older than 140 ignore.
 - **The webcam** needs the browser's camera permission for the extension. Chrome and Firefox ask the first time.
 
 ## Logging

@@ -194,14 +194,16 @@ export class VaultService {
     }
   }
 
-  usableKeySlots(envelope, rpId) {
-    return activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && s.rp_id === rpId);
+  // rpIds: the relying party IDs this browser can use (one or a list).
+  usableKeySlots(envelope, rpIds) {
+    const ids = [rpIds].flat();
+    return activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && ids.includes(s.rp_id));
   }
 
   // Decrypts the vault for one use, without unlocking it for other pages:
   // the key stays in the caller's memory only.
-  async openWithSecurityKey({ envelope, filename }, rpId) {
-    const { dekRaw, slot } = await this.#dekFromKey(envelope, rpId);
+  async openWithSecurityKey({ envelope, filename }, rpIds) {
+    const { dekRaw, slot } = await this.#dekFromKey(envelope, rpIds);
     return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id, session: false });
   }
 
@@ -217,8 +219,8 @@ export class VaultService {
     return payload;
   }
 
-  async #dekFromKey(envelope, rpId) {
-    const slots = this.usableKeySlots(envelope, rpId);
+  async #dekFromKey(envelope, rpIds) {
+    const slots = this.usableKeySlots(envelope, rpIds);
     assert(slots.length > 0, 'No security key is enrolled for this browser yet. Unlock with the recovery code, then add this browser’s key.');
     const { slot, output } = await this.evaluatePrf(slots);
     return { dekRaw: await unwrapDek({ vaultId: envelope.vault_id, slot, secret: output }), slot };
@@ -240,8 +242,8 @@ export class VaultService {
     throw new Error('That code does not match this vault’s recovery code or any SSH key backup.');
   }
 
-  async unlockWithSecurityKey({ envelope, filename }, rpId) {
-    const { dekRaw, slot } = await this.#dekFromKey(envelope, rpId);
+  async unlockWithSecurityKey({ envelope, filename }, rpIds) {
+    const { dekRaw, slot } = await this.#dekFromKey(envelope, rpIds);
     return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id });
   }
 
@@ -483,7 +485,7 @@ export class VaultService {
   //   - another vault: likewise, once its key or `recoveryCode` opens it.
   // Merging needs the stored vault unlocked.
   // Returns { result: 'stored' | 'merged' | 'unchanged', added, vaultId, version }.
-  async importEnvelope(envelope, { recoveryCode, rpId } = {}) {
+  async importEnvelope(envelope, { recoveryCode, rpIds } = {}) {
     const versions = await this.listVersions();
     const session = await store.getSession();
     const newest = versions[0]?.version ?? 0;
@@ -508,8 +510,8 @@ export class VaultService {
       imported = await openEnvelope(envelope, session.dekRaw);
     } else if (recoveryCode) {
       imported = await openEnvelope(envelope, (await this.#dekFromRecoveryCode(envelope, recoveryCode)).dekRaw);
-    } else if (rpId && this.usableKeySlots(envelope, rpId).length > 0) {
-      imported = await openEnvelope(envelope, (await this.#dekFromKey(envelope, rpId)).dekRaw);
+    } else if (rpIds && this.usableKeySlots(envelope, rpIds).length > 0) {
+      imported = await openEnvelope(envelope, (await this.#dekFromKey(envelope, rpIds)).dekRaw);
     } else {
       throw new ForeignVaultError();
     }
