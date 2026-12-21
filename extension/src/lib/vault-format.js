@@ -199,18 +199,32 @@ export async function sealEnvelope({ header, dekRaw, payload }) {
   return envelope;
 }
 
-export async function openEnvelope(envelope, dekRaw) {
+// select(entries) picks the entries to return; the rest are dropped and only
+// counted in payload.withheld (live entries only). The payload is one JSON
+// document, so every entry is briefly decoded: dropping them leaves nothing
+// that refers to them, and the decrypted bytes are zeroed.
+export async function openEnvelope(envelope, dekRaw, { select } = {}) {
   const header = headerOf(envelope);
   validateHeader(header);
   const key = await importDek(dekRaw);
   const plaintext = await open(key, fromBase64Url(envelope.payload.iv), fromBase64Url(envelope.payload.ct), headerAad(header));
-  const payload = JSON.parse(fromUtf8(plaintext));
+  let payload;
+  try {
+    payload = JSON.parse(fromUtf8(plaintext));
+  } finally {
+    plaintext.fill(0);
+  }
   assert(payload.vault_id === header.vault_id, 'decrypted payload belongs to a different vault');
   assert(payload.version === header.version, 'decrypted payload version does not match header');
   assert(Array.isArray(payload.entries), 'payload.entries must be an array');
   payload.entries.forEach(validateEntry);
   delete payload.pad;
   log.info('opened vault', { version: payload.version, entries: payload.entries.length });
+  if (select) {
+    const kept = select(payload.entries);
+    payload.withheld = payload.entries.filter((e) => !e.deleted && !kept.includes(e)).length;
+    payload.entries = kept;
+  }
   return payload;
 }
 

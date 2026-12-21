@@ -200,20 +200,25 @@ export class VaultService {
     return activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && ids.includes(s.rp_id));
   }
 
-  // Decrypts the vault for one use, without unlocking it for other pages:
-  // the key stays in the caller's memory only.
-  async openWithSecurityKey({ envelope, filename }, rpIds) {
+  // Decrypts the vault for one use, without unlocking it for other pages.
+  // select: see openEnvelope.
+  async openWithSecurityKey({ envelope, filename }, rpIds, { select } = {}) {
     const { dekRaw, slot } = await this.#dekFromKey(envelope, rpIds);
-    return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id, session: false });
+    return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id, session: false, select });
   }
 
-  async openWithRecoveryCode({ envelope, filename }, code) {
+  async openWithRecoveryCode({ envelope, filename }, code, { select } = {}) {
     const { dekRaw, slot } = await this.#dekFromRecoveryCode(envelope, code);
-    return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id, session: false });
+    return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id, session: false, select });
   }
 
-  async #completeUnlock({ envelope, filename, dekRaw, slotId, session = true }) {
-    const payload = await openEnvelope(envelope, dekRaw); // proves authenticity of this version
+  async #completeUnlock({ envelope, filename, dekRaw, slotId, session = true, select }) {
+    let payload;
+    try {
+      payload = await openEnvelope(envelope, dekRaw, { select }); // proves authenticity of this version
+    } finally {
+      if (!session) dekRaw.fill(0);
+    }
     if (session) await store.startSession({ dekRaw, vaultId: envelope.vault_id, slotId });
     await this.#remember(envelope, filename);
     return payload;

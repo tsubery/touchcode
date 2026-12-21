@@ -73,6 +73,7 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
     stopped = true;
   };
   stop.revealAll = () => {};
+  stop.painted = Promise.resolve();
   let stopped = false;
   if (entries.length === 0) {
     container.append(el('p', { class: 'muted' }, emptyText));
@@ -156,7 +157,8 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
     await paint();
     if (!stopped) setTimeout(tick, 1000 - (Date.now() % 1000) + 5);
   };
-  tick();
+  // Actions appear only once a code is computed, so wait for this before focusing one.
+  stop.painted = tick();
   stop.revealAll = (on) => {
     for (const r of rows) r.revealed = on;
     return paint();

@@ -52,7 +52,6 @@ export const dropbox = {
 
 | Field | What |
 |---|---|
-| `origin` | This extension's origin, for providers that bind tokens to it |
 | `clientName` | `Touchcode (Chrome)` or `Touchcode (Firefox)` |
 | `redirectUri()` | `identity.getRedirectURL()` |
 | `launchWebAuthFlow(url)` | `identity.launchWebAuthFlow({ url, interactive: true })`: resolves to the redirected URL |

@@ -1,6 +1,6 @@
 // Homefolder as a vault storage provider. Each vault version is an immutable
 // (Final) document in one folder; the token needs only list, read and create
-// there, and is bound to this extension's origin.
+// there.
 import { assert, assertString } from '../../lib/assert.js';
 import { createLogger } from '../../lib/log.js';
 import { BackendConflictError } from '../errors.js';
@@ -57,9 +57,6 @@ async function check(config, env) {
   const missing = REQUIRED_OPERATIONS.filter((p) => !perms.includes(p));
   assert(missing.length === 0, `The token is missing permissions on ${config.folder}: ${missing.join(', ')}`);
   const extra = UNWANTED_OPERATIONS.filter((p) => perms.includes(p));
-  if (Array.isArray(info.origins) && !info.origins.includes(env.origin)) {
-    return { level: 'warn', message: `Token works, but Homefolder reports it is not bound to ${env.origin}.` };
-  }
   if (extra.length) {
     return { level: 'warn', message: `Connected. The token has more permissions than needed (${extra.join(', ')}); consider narrowing it to ${REQUIRED_OPERATIONS.join(', ')}.` };
   }
@@ -74,7 +71,7 @@ export const homefolder = {
     {
       id: 'approve',
       label: 'Connect to Homefolder',
-      help: `Opens Homefolder to approve ${REQUIRED_OPERATIONS.join(', ')} on one folder, bound to this extension.`,
+      help: `Opens Homefolder to approve ${REQUIRED_OPERATIONS.join(', ')} on one folder.`,
       fields: [
         { name: 'baseOrigin', label: 'Homefolder base URL', value: DEFAULT_BASE },
         { name: 'folder', label: 'Vault folder', value: DEFAULT_FOLDER },
@@ -84,7 +81,7 @@ export const homefolder = {
         const folder = validateFolder(values.folder.trim());
         const state = newState();
         const redirectUri = env.redirectUri();
-        const url = buildPermissionRequestUrl({ baseOrigin, name: env.clientName, folder, origin: env.origin, redirectUri, state });
+        const url = buildPermissionRequestUrl({ baseOrigin, name: env.clientName, folder, redirectUri, state });
         log.info('starting permission flow', { baseOrigin, folder, redirectUri });
         let redirected;
         try {
@@ -100,7 +97,7 @@ export const homefolder = {
       id: 'manual',
       label: 'Save token',
       collapsed: 'Paste a token manually',
-      help: `Create a token with an exact grant on the folder for ${REQUIRED_OPERATIONS.join(', ')}, and bind this extension's origin to it on the Tokens tab.`,
+      help: `Create a token with an exact grant on the folder for ${REQUIRED_OPERATIONS.join(', ')}.`,
       fields: [
         { name: 'tenantOrigin', label: 'Tenant URL', placeholder: 'https://me.homefolder.ai' },
         { name: 'folder', label: 'Vault folder', value: DEFAULT_FOLDER },

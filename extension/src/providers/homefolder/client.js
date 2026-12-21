@@ -51,23 +51,21 @@ export function encodeFolderPath(folder) {
 }
 
 // Builds the public token link: `name` and `authorization_details` (RFC 9396),
-// plus `origins`, `redirect_uri` and `state` for the extension hand-off.
-export function buildPermissionRequestUrl({ baseOrigin, name, folder, origin, redirectUri, state }) {
+// plus `redirect_uri` and `state` for the extension hand-off.
+export function buildPermissionRequestUrl({ baseOrigin, name, folder, redirectUri, state }) {
   validateOrigin(baseOrigin);
   validateFolder(folder);
   assertString(name, 'token name', { max: 120, pattern: /^[A-Za-z0-9 .,:;_/()[\]@#&+'-]+$/ });
   const details = [{ type: DETAIL_TYPE, folder, actions: [...REQUIRED_OPERATIONS] }];
   const params = new URLSearchParams({ name, authorization_details: JSON.stringify(details) });
-  if (origin) params.set('origins', JSON.stringify([origin]));
   if (redirectUri) {
-    assert(origin, 'redirect_uri needs the extension origin bound to the token');
     assertString(state, 'state', { min: 16, max: 128, pattern: /^[A-Za-z0-9_-]+$/ });
     params.set('redirect_uri', redirectUri);
     params.set('state', state);
   }
   const query = params.toString();
   assert(query.length <= MAX_LINK_PARAMS_BYTES, 'permission request too long', { length: query.length });
-  log.debug('built permission link', { name, folder, origin, redirectUri, queryLength: query.length });
+  log.debug('built permission link', { name, folder, redirectUri, queryLength: query.length });
   return `${baseOrigin}/dashboard/permissions/request?${query}`;
 }
 
@@ -108,11 +106,9 @@ export class HomefolderClient {
     try {
       res = await this.fetch(url, { method, headers: { Authorization: `Bearer ${this.token}`, ...headers }, body, cache: 'no-store', credentials: 'omit' });
     } catch (err) {
-      // An origin rejection also lands here: without CORS headers the browser hides the 403.
+      // A response without CORS headers also lands here: the browser hides it.
       log.warn('network error', { method, path, error: err?.message });
-      throw new BackendOfflineError(
-        `Could not reach ${this.tenantOrigin}. Either you are offline, or Homefolder rejected this extension's origin (${globalThis.location?.origin ?? 'unknown'}); check that the token is bound to it on the Tokens tab.`,
-      );
+      throw new BackendOfflineError(`Could not reach ${this.tenantOrigin}. Either you are offline, or it did not allow this extension's request (CORS).`);
     }
     const requestId = res.headers.get('x-request-id');
     const text = await res.text();
@@ -151,7 +147,7 @@ export class HomefolderClient {
 
   async inspectToken(folder) {
     const result = await this.operation('inspect_token', folder ? { folder } : {});
-    log.info('inspect_token', { name: result.name, expires_at: result.expires_at, permissions: result.permissions, origins: result.origins });
+    log.info('inspect_token', { name: result.name, expires_at: result.expires_at, permissions: result.permissions });
     return result;
   }
 

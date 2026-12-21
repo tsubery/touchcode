@@ -26,7 +26,7 @@ A browser extension for Chrome/Edge and Firefox that generates two-factor (TOTP)
 | `extension/tests/age.test.mjs` | age encryption to SSH keys, checked against Node's crypto and the real `age` and `ssh-keygen` tools |
 | `extension/tests/e2e/run.mjs` | Real Chromium + virtual FIDO2 key with PRF + fake Homefolder over HTTP |
 | `extension/tests/e2e/firefox.mjs` | Real Firefox through geckodriver + WebDriver virtual key with PRF |
-| `extension/tests/fake-homefolder.mjs` | Fake tenant that implements Homefolder's origin and CORS rules |
+| `extension/tests/fake-homefolder.mjs` | Fake Homefolder tenant: the API calls the extension makes, over CORS |
 
 ## Build and test
 
@@ -41,8 +41,8 @@ npm run build && GECKODRIVER=/path/to/geckodriver node tests/e2e/firefox.mjs
 
 ## Install
 
-- **Chrome / Edge:** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked", and pick `extension/dist/chrome`. The manifest pins the ID, so an origin bound to a provider token stays stable: `chrome-extension://lkjkaekmepablccpneilchmeihgmolfn`. `npm run build` prints it again. `chrome-public-key.txt` defines it, so keep that file.
-- **Firefox (128+):** open `about:debugging`, then "This Firefox", then "Load Temporary Add-on", and pick `extension/dist/firefox/manifest.json`. A permanent install needs AMO signing. Firefox gives each install a random `moz-extension://<uuid>` origin, which the vault page shows. Each install gets its own token.
+- **Chrome / Edge:** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked", and pick `extension/dist/chrome`. The manifest pins the ID, so it is the same in every install: `lkjkaekmepablccpneilchmeihgmolfn`. That keeps the sign-in redirect stable, and lets keys enrolled under the extension ID work in every Chrome. `npm run build` prints it again. `chrome-public-key.txt` defines it, so keep that file.
+- **Firefox (128+):** open `about:debugging`, then "This Firefox", then "Load Temporary Add-on", and pick `extension/dist/firefox/manifest.json`. A permanent install needs AMO signing. Firefox gives each install a random `moz-extension://<uuid>` address.
 
 ## First run
 
@@ -58,11 +58,11 @@ npm run build && GECKODRIVER=/path/to/geckodriver node tests/e2e/firefox.mjs
    - **Secret:** type the base32 secret.
 
    Then check the domains where the code may be filled. They are guessed from the issuer as *name*.com.
-4. **Use it.** Click the toolbar button and touch any enrolled key. Only the codes for the current site are shown: press **Fill**, or click the code to copy it. Codes for other sites stay hidden, and aren't even rendered, until you press **Show other codes**. The window closes after a fill or copy, or after two minutes, and the next code takes another touch.
+4. **Use it.** Click the toolbar button and touch any enrolled key. Only the codes for the current site are shown: press **Fill**, or click the code to copy it. Codes for other sites are dropped from memory right after decrypting: **Show other codes** takes another touch (or the recovery code again). On a site with no code, every code is kept but none is rendered until you press **Show all codes**. The window closes after a fill or copy, or after two minutes, and the next code takes another touch.
 
 ### Cloud sync and backup (optional)
 
-At the bottom of the vault page, open **Cloud sync and backup** and choose **Connect to Homefolder**. The extension opens Homefolder's approval page with a public token link asking for `list`, `read` and `create` on `secrets/totp`, bound to this extension's origin. The link carries `name`, `authorization_details` ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)), `origins`, `redirect_uri` and `state`. After you approve, the token comes back through `identity.launchWebAuthFlow`. If Homefolder shows the token instead, use **Paste a token manually**.
+At the bottom of the vault page, open **Cloud sync and backup** and choose **Connect to Homefolder**. The extension opens Homefolder's approval page with a public token link asking for `list`, `read` and `create` on `secrets/totp`. The link carries `name`, `authorization_details` ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)), `redirect_uri` and `state`. After you approve, the token comes back through `identity.launchWebAuthFlow`. If Homefolder shows the token instead, use **Paste a token manually**.
 
 After connecting, the extension offers to copy your vault there. **Stop using Homefolder** offers to copy the newest version back into the browser.
 
@@ -94,12 +94,26 @@ Press **Bulk import** and pick the export file. Supported: LastPass Authenticato
 |---|---|
 | Cloud provider or the account is compromised | Attacker gets ciphertext only. On Homefolder every version is immutable, and junk files are skipped. |
 | An old version is served to hide newer ones | Detected: each browser refuses versions older than the newest it has verified in that location. |
-| Token stolen by a website or another extension | Useless: the Homefolder token is bound to this extension's origin. |
+| Homefolder token stolen | It works from anywhere until you revoke it in Homefolder, but only for `list`, `read` and `create` on the vault folder: the thief gets ciphertext and can add junk files, which are skipped. Existing versions can't be changed or deleted. |
 | Lookalike phishing site | No Fill offered, and the fill script re-checks the page's hostname before typing. |
 | Lost security key | Unlock with another key or the recovery code, then revoke the lost key's slot. Delete old versions and exported files if needed (see VAULT-FORMAT rule 4). |
 | Exported file stolen | Ciphertext only. It opens with the vault's keys, recovery code or SSH key backups as of the export, including slots revoked later. |
 | SSH private key stolen | Opens the vault, like the recovery code: revoke that SSH key backup. Only one key's backup is affected. |
-| Malware on the computer | **Not covered.** While the vault page is unlocked, the data key sits in `storage.session` (memory only). That auto-lock defaults to 15 minutes and restarts on every change. The codes window never uses it: it decrypts with its own touch and keeps the result in its own memory. |
+| Malware on the computer | **Not covered, but limited.** Malware that controls your browser or account can wait for you to unlock. Touches and site-only decryption narrow what it gets: see [Malware: what the touch limits](#malware-what-the-touch-limits). |
+
+### Malware: what the touch limits
+
+No extension can protect secrets from malware that runs as you: it can read the browser's memory, inject script into extension pages, or show you a fake prompt to touch the key. What Touchcode does is make each exposure small, and make it cost a physical touch.
+
+- **No standing access to codes.** The codes window decrypts only after a touch, and every opening takes a new one. It never uses the settings page's unlocked session. The key gives its unlock secret (the PRF output) only to a touch, so malware cannot pull codes whenever it likes: it has to wait until you touch the key, or trick you into it.
+- **Only the current site's secrets are kept.** On a site that has codes, the window keeps just those entries and drops the rest right after decrypting. It zeroes the decrypted bytes and its copy of the data key. So a memory dump, a screenshot or a script reaching into that window gets one site's secret, not the whole vault. **Show other codes** takes another touch.
+- **Short lifetime.** The codes window closes after a fill, a copy or two minutes, and its memory goes with it.
+
+What this does not cover:
+
+- **The decrypted vault is still briefly in memory as a whole.** The vault is one encrypted document, so every entry is decoded for a moment before the others are dropped. JavaScript can't wipe strings, so copies can stay in the heap until garbage collection. This narrows the exposure; it does not remove it.
+- **An unlocked settings page holds the whole vault.** While it is unlocked, the data key sits in `storage.session` (memory only), and anything that can read it can decrypt every entry. The auto-lock defaults to 15 minutes and restarts on every change: lock the page when you are done.
+- **A touch is still a touch.** Malware that gets you to touch the key at the wrong moment gets what that touch opens: one site's codes in the codes window, or everything on the settings page.
 
 ### Known limitations
 
@@ -108,7 +122,7 @@ Press **Bulk import** and pick the export file. Supported: LastPass Authenticato
 - **Browser storage is per profile.** Removing the extension deletes a vault stored only in the browser. Export it, or connect a provider.
 - **Copied codes stay on the clipboard.** Extensions can't reliably clear it after the codes window closes, so prefer Fill.
 - **One key name for every browser.** Keys are enrolled for `touchcode.invalid` (see VAULT-FORMAT). That needs host permission for that one reserved name: Chrome lists it at install as access to touchcode.invalid, and Firefox may ask the first time a key is used. Any other extension with access to that name, or to all sites, could also ask your key for a vault's PRF output, though still only with your fingerprint and the vault's key IDs and salts.
-- **Firefox: use version 150 or newer.** Older Firefox (tested: 147) only lets an extension use its own per-install address, so keys enrolled there work only in that install. A temporary add-on (about:debugging) gets a new address each time Firefox starts, so its keys stop working after a restart, and you need the recovery code. Both end-to-end tests pass, in Chromium and in Firefox 147 (`tests/e2e/firefox.mjs`). The Firefox build passes `web-ext lint` with 0 errors. Its two warnings concern `data_collection_permissions`, which Firefox versions older than 140 ignore.
+- **Firefox: use version 150 or newer.** Older Firefox (tested: 147) only lets an extension use its own per-install address, so keys enrolled there work only in that install. A temporary add-on (about:debugging) gets a new address each time Firefox starts, so its keys stop working after a restart, and you need the recovery code. Both end-to-end tests pass, in Chromium and in Firefox 147 and 162 (`tests/e2e/firefox.mjs`). On 162, keys are enrolled for `touchcode.invalid`. The Firefox build passes `web-ext lint` with 0 errors. Its two warnings concern `data_collection_permissions`, which Firefox versions older than 140 ignore.
 - **The webcam** needs the browser's camera permission for the extension. Chrome and Firefox ask the first time.
 
 ## Logging

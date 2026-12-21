@@ -1,12 +1,13 @@
 // Opened by the toolbar button for one tab. Every opening takes a touch: the
 // vault is decrypted into this window's memory only, never into the session
-// that the settings page uses, and is gone when the window closes.
+// that the settings page uses, and is gone when the window closes. On a site
+// that has codes, only those are kept.
 import { ext } from './lib/ext.js';
 import { createLogger } from './lib/log.js';
 import * as store from './lib/store.js';
 import { loadContext } from './lib/context.js';
 import { $, el, show, setStatus, busy, renderCodeList } from './lib/ui.js';
-import { eligibleTabHostname, entryMatchesHostname } from './lib/domain.js';
+import { eligibleTabHostname, entryMatchesHostname, selectForSite } from './lib/domain.js';
 import { fillInTab } from './lib/fill.js';
 import { displayName } from './lib/otpauth.js';
 import { explainWebauthnError, localRpIds, requestKeyAccess } from './lib/webauthn.js';
@@ -28,17 +29,19 @@ async function targetTab() {
   }
 }
 
-function showCodes(entries, tab) {
-  show($('#touch'), false);
-  show($('#codes'));
-  setTimeout(() => window.close(), OPEN_MS);
-  $('#codes').addEventListener('click', (e) => {
-    if (e.target.closest('.code')) setTimeout(() => window.close(), COPIED_CLOSE_MS);
-  });
-  const hostname = eligibleTabHostname(tab?.url);
-  const live = entries.filter((e) => !e.deleted).sort((a, b) => displayName(a).localeCompare(displayName(b)));
-  const matches = hostname ? live.filter((e) => entryMatchesHostname(e, hostname)) : [];
-  log.info('codes shown', { total: live.length, matches: matches.length, hostname });
+function keepOpen() {
+  clearTimeout(keepOpen.timer);
+  keepOpen.timer = setTimeout(() => window.close(), OPEN_MS);
+}
+
+// askForOthers() opens the vault again without a site filter; it is called
+// when the first opening left the other codes out of memory.
+function codesView(tab, hostname, askForOthers) {
+  let matches = [];
+  let others = [];
+  let withheld = 0;
+  let showAll = false;
+  let stops = [];
 
   const fill = async (entry, code) => {
     const result = await fillInTab(tab.id, code, entry.domains);
@@ -51,11 +54,8 @@ function showCodes(entries, tab) {
   };
   // Codes for other sites are not even rendered until asked for, so they are
   // not on screen (or in a screenshot) while filling this one.
-  const others = live.filter((e) => !matches.includes(e));
-  let showAll = false;
-  let stops = [];
   const render = () => {
-    stops.forEach((s) => s());
+    stops.forEach((stop) => stop());
     stops = [];
     $('#matches').replaceChildren();
     if (matches.length) {
@@ -70,25 +70,51 @@ function showCodes(entries, tab) {
     const rest = others.filter((e) => !query || displayName(e).toLowerCase().includes(query) || e.domains.some((d) => d.includes(query)));
     stops.push(renderCodeList($('#list'), rest, { emptyText: query ? 'No code matches the search.' : '' }));
   };
-  if (!live.length) {
-    $('#no-match').textContent = 'No codes yet. Add some in Manage.';
-  } else if (!matches.length) {
-    $('#no-match').textContent = hostname ? `No code is set up for ${hostname}.` : 'This tab is not a website a code can be filled on.';
-  }
-  show($('#no-match'), !matches.length);
-  $('#show-all').textContent = matches.length ? `Show other codes (${others.length})` : `Show all codes (${others.length})`;
-  show($('#show-all'), others.length > 0);
-  $('#show-all').addEventListener('click', () => {
+  const revealOthers = () => {
     showAll = true;
     log.info('showing all codes', { count: others.length });
     show($('#show-all'), false);
     show($('#all'));
     render();
     $('#search').focus();
+  };
+
+  $('#codes').addEventListener('click', (e) => {
+    if (e.target.closest('.code')) setTimeout(() => window.close(), COPIED_CLOSE_MS);
   });
+  $('#show-all').addEventListener('click', (e) => (withheld ? askForOthers(e) : revealOthers()));
   $('#search').addEventListener('input', render);
-  render();
-  $(matches.length ? '#matches button.primary' : '#show-all')?.focus();
+
+  return (payload) => {
+    show($('#touch'), false);
+    show($('#codes'));
+    keepOpen();
+    const live = payload.entries.filter((e) => !e.deleted).sort((x, y) => displayName(x).localeCompare(displayName(y)));
+    matches = hostname ? live.filter((e) => entryMatchesHostname(e, hostname)) : [];
+    others = live.filter((e) => !matches.includes(e));
+    const reopened = withheld > 0;
+    withheld = payload.withheld ?? 0;
+    log.info('codes shown', { matches: matches.length, others: others.length, withheld, hostname });
+    const count = others.length + withheld;
+    if (!count && !matches.length) {
+      $('#no-match').textContent = 'No codes yet. Add some in Manage.';
+    } else if (!matches.length) {
+      $('#no-match').textContent = hostname ? `No code is set up for ${hostname}.` : 'This tab is not a website a code can be filled on.';
+    }
+    show($('#no-match'), !matches.length);
+    $('#show-all').textContent = `${matches.length ? 'Show other codes' : 'Show all codes'} (${count})${withheld ? ' · unlock again' : ''}`;
+    show($('#show-all'), count > 0);
+    if (reopened) {
+      revealOthers();
+      return;
+    }
+    render();
+    if (matches.length) {
+      stops[0].painted.then(() => document.querySelector('#matches button.primary')?.focus());
+    } else {
+      $('#show-all').focus();
+    }
+  };
 }
 
 async function main() {
@@ -108,22 +134,46 @@ async function main() {
   if (loaded.source === 'cache') setStatus(status, 'Offline: using the cached copy of the vault.', 'warn');
   const rpIds = localRpIds();
   const slots = ctx.vault.usableKeySlots(loaded.envelope, rpIds);
+  const hostname = eligibleTabHostname(tab?.url);
+  // On a site with codes, the other codes are dropped right after decrypting;
+  // showing them takes another touch.
+  let select = hostname ? selectForSite(hostname) : undefined;
+  const keyNames = slots.length === 1 ? `“${slots[0].label}”` : `any of: ${slots.map((s) => `“${s.label}”`).join(', ')}`;
+  const prompt = (what) => {
+    $('#touch-prompt').textContent = slots.length
+      ? `Touch ${keyNames} ${what}.`
+      : 'No security key is enrolled for this browser. Use the recovery code, or add this browser’s key in Manage.';
+  };
+  prompt('to get a code');
   show($('#touch'));
   show($('#touch-key'), slots.length > 0);
-  $('#touch-prompt').textContent = slots.length
-    ? `Touch ${slots.length === 1 ? `“${slots[0].label}”` : `any of: ${slots.map((s) => `“${s.label}”`).join(', ')}`} to get a code.`
-    : 'No security key is enrolled for this browser. Use the recovery code, or add this browser’s key in Manage.';
 
-  let opened = false;
+  let opened = null; // 'key' or 'code'
   const withKey = async () => {
     try {
-      const payload = await ctx.vault.openWithSecurityKey(loaded, rpIds);
-      opened = true;
-      showCodes(payload.entries, tab);
+      const payload = await ctx.vault.openWithSecurityKey(loaded, rpIds, { select });
+      opened = 'key';
+      showPayload(payload);
     } catch (err) {
       throw new Error(err instanceof DOMException ? explainWebauthnError(err) : err.message);
     }
   };
+  const showPayload = codesView(tab, hostname, (event) => {
+    select = undefined;
+    if (opened === 'code') {
+      prompt('to show the other codes, or enter the code again');
+      show($('#codes'), false);
+      show($('#touch'));
+      $('#code').closest('details').open = true;
+      $('#code').focus();
+      return;
+    }
+    const access = requestKeyAccess();
+    busy(event.currentTarget, status, async () => {
+      await access;
+      await withKey();
+    });
+  });
   $('#touch-key').addEventListener('click', (e) => {
     const access = requestKeyAccess();
     busy(e.currentTarget, status, async () => {
@@ -133,10 +183,10 @@ async function main() {
   });
   $('#use-code').addEventListener('click', (e) =>
     busy(e.currentTarget, status, async () => {
-      const payload = await ctx.vault.openWithRecoveryCode(loaded, $('#code').value);
+      const payload = await ctx.vault.openWithRecoveryCode(loaded, $('#code').value, { select });
       $('#code').value = '';
-      opened = true;
-      showCodes(payload.entries, tab);
+      opened = 'code';
+      showPayload(payload);
     }),
   );
   if (!slots.length) return;

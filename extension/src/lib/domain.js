@@ -51,6 +51,16 @@ export function entryMatchesHostname(entry, hostname) {
   return Array.isArray(entry.domains) && entry.domains.some((d) => hostnameMatches(hostname, d));
 }
 
+// A select for openEnvelope: the live entries for hostname, or every entry
+// when none matches, so a site without a code still needs only one touch to
+// list the rest.
+export function selectForSite(hostname) {
+  return (entries) => {
+    const matches = entries.filter((e) => !e.deleted && entryMatchesHostname(e, hostname));
+    return matches.length ? matches : entries;
+  };
+}
+
 // Only https pages are eligible for autofill (plus http://localhost for testing).
 export function eligibleTabHostname(url) {
   if (typeof url !== 'string') return null;

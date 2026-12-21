@@ -3,7 +3,7 @@
 //   - loads dist/chrome as an unpacked extension (pinned ID)
 //   - emulates a FIDO2 security key with PRF + user verification via CDP
 //   - starts with the vault in browser storage, exports it, moves it to the
-//     fake Homefolder (token-bound origins and CORS over HTTP) and back
+//     fake Homefolder (CORS over HTTP) and back
 //   - adds codes from a QR image and from a fake webcam showing a QR code
 //   - checks that the codes window takes a touch every time it opens
 //   - starts with site access withheld, so the first key is browser-only, then
@@ -37,8 +37,8 @@ const step = (msg) => console.log(`[e2e] ${msg}`);
 const server = new FakeHomefolder({ verbose });
 const http = await server.listen(0);
 server.tenantOrigin = `http://127.0.0.1:${http.address().port}`;
-server.addToken(TOKEN, { name: 'Touchcode (Chrome)', folder: 'secrets/totp', operations: ['list', 'read', 'create'], origins: [ids.chromeOrigin] });
-step(`fake Homefolder at ${server.tenantOrigin}, token bound to ${ids.chromeOrigin}`);
+server.addToken(TOKEN, { name: 'Touchcode (Chrome)', folder: 'secrets/totp', operations: ['list', 'read', 'create'] });
+step(`fake Homefolder at ${server.tenantOrigin}`);
 
 const userDataDir = mkdtempSync(join(tmpdir(), 'touchcode-e2e-'));
 const mediaDir = mkdtempSync(join(tmpdir(), 'touchcode-e2e-media-'));
@@ -98,6 +98,13 @@ try {
     await (d.type() === 'prompt' ? d.accept(answers.shift() ?? '') : d.accept());
   });
   const openStorage = () => page.locator('#storage').evaluate((d) => (d.open = true));
+  // The toolbar button's activeTab grant is what lets the codes window read its
+  // tab's URL; Playwright cannot press that button, so codes.html?tab=… gets a stub.
+  await page.addInitScript(() => {
+    if (location.pathname.endsWith('/codes.html') && location.search.includes('tab=')) {
+      chrome.tabs.get = async (id) => ({ id, url: 'https://login.example.com/' });
+    }
+  });
   const signCount = async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.reduce((n, c) => n + c.signCount, 0);
   const waitStatus = async (re) => {
     await page.waitForFunction((src) => new RegExp(src).test(document.querySelector('#status')?.textContent ?? ''), re.source);
@@ -198,7 +205,7 @@ try {
   assert.ok(dialogs.some((d) => /Copy the vault \(version 4\) to Homefolder/.test(d)));
   assert.ok(server.log.some((l) => l.method === 'OPTIONS' && l.result === 'preflight_ok'), 'browser sent a CORS preflight that the server accepted');
   assert.match(await page.textContent('#locked-keys'), /Blue key/);
-  step('vault copied to Homefolder; CORS preflight from the extension origin accepted');
+  step('vault copied to Homefolder; CORS preflight answered');
 
   // 7. Unlock with the security key, then lock and unlock with the recovery code.
   await page.click('#unlock-key');
@@ -257,7 +264,7 @@ try {
     const text = new TextDecoder().decode(f.bytes);
     assert.ok(!text.includes(SECRET) && !text.includes('Example') && !text.includes('alice') && !text.includes('example.com'), `${name} leaks plaintext`);
   }
-  assert.ok(!server.log.some((l) => ['invalid_origin', 'origin_not_bound'].includes(l.result)), 'no origin rejections');
+  assert.ok(!server.log.some((l) => l.result === 'unauthorized'), 'every request carried the token');
   step(`server holds ${files.length} immutable encrypted version(s), no plaintext`);
 
   // 12. A code from the webcam in Homefolder, then back to browser storage, taking the newer version along.
@@ -296,6 +303,28 @@ try {
   await page.click('#toggle-codes');
   assert.deepEqual(await codeTexts(), ['••• •••', '••• •••'], 'Hide all codes hides them again');
   step('code added from the webcam; moved back to browser storage with the newer version from Homefolder');
+
+  // 12b. On a site with codes, the others are left out of memory until another touch.
+  {
+    const before = await signCount();
+    await page.goto(`chrome-extension://${extId}/codes.html?tab=7`);
+    await page.locator('#matches .code').first().waitFor();
+    assert.equal(await page.locator('#matches .code').count(), 1, 'only the example.com code shown');
+    assert.match(await page.textContent('#matches'), /For login\.example\.com/);
+    assert.equal(await page.locator('#matches button.primary', { hasText: 'Fill' }).count(), 1);
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Fill');
+    assert.equal(await status.isVisible(), false, 'no error shown');
+    assert.equal(await page.textContent('#show-all'), 'Show other codes (1) · unlock again');
+    assert.equal(await page.locator('#list .code').count(), 0);
+    assert.equal(await signCount(), before + 1);
+    await page.click('#show-all');
+    await page.waitForFunction(() => /^\d{3} \d{3}$/.test(document.querySelector('#list .code')?.textContent ?? ''));
+    assert.equal(await page.locator('#list .code').count(), 1);
+    assert.equal(await signCount(), before + 2, 'showing the other codes took another touch');
+  }
+  await page.goto(`chrome-extension://${extId}/vault.html`);
+  await page.locator('#v-unlocked').waitFor({ state: 'visible' });
+  step('on a site with codes, the codes window keeps only those; the others took another touch');
 
   // 13. SSH key backup: only the public key goes in; age and the private key get the code back out.
   const sshDir = mkdtempSync(join(tmpdir(), 'touchcode-e2e-ssh-'));

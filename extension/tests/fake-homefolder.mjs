@@ -1,7 +1,7 @@
 // In-memory Homefolder tenant implementing the parts of the real contract the
-// extension uses, including the origin rules for /v1 (token-bound origins and
-// CORS, see "Browser apps" in Homefolder's llms.txt). Used by unit tests (as a
-// fetch implementation) and by the E2E test (as a real HTTP server).
+// extension uses, answering CORS so a browser extension can call it. Used by
+// unit tests (as a fetch implementation) and by the E2E test (as a real HTTP
+// server).
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 
@@ -10,19 +10,15 @@ const ALLOW_HEADERS = 'authorization, content-type, content-disposition, content
 export class FakeHomefolder {
   constructor({ tenantOrigin = 'https://me.homefolder.test', verbose = false } = {}) {
     this.tenantOrigin = tenantOrigin;
-    this.tokens = new Map(); // token -> { name, grants: [{folder, operations}], origins: [] }
+    this.tokens = new Map(); // token -> { name, grants: [{folder, operations}] }
     this.files = new Map(); // `${folder}/${filename}` -> { bytes, final }
     this.log = [];
     this.verbose = verbose;
     this.hooks = {};
   }
 
-  addToken(token, { name = 'test', folder, operations, origins = [] }) {
-    this.tokens.set(token, { name, grants: [{ folder, scope: 'exact', operations }], origins });
-  }
-
-  originSet() {
-    return new Set([...this.tokens.values()].flatMap((t) => t.origins));
+  addToken(token, { name = 'test', folder, operations }) {
+    this.tokens.set(token, { name, grants: [{ folder, scope: 'exact', operations }] });
   }
 
   record(entry) {
@@ -35,33 +31,19 @@ export class FakeHomefolder {
     const origin = headers.origin;
     const cors = (o) => (o ? { 'access-control-allow-origin': o, vary: 'Origin', 'access-control-expose-headers': 'etag, preference-applied, retry-after, x-request-id' } : {});
     const json = (status, obj, extra = {}) => ({ status, headers: { 'content-type': 'application/json', ...extra }, body: JSON.stringify(obj) });
-    const foreign = origin && origin !== this.tenantOrigin;
-    const known = foreign && this.originSet().has(origin);
+    const extra = cors(origin);
 
     if (method === 'OPTIONS') {
-      if (known) {
-        this.record({ method, path, origin, result: 'preflight_ok' });
-        return { status: 204, headers: { ...cors(origin), 'access-control-allow-methods': 'GET, POST, PUT, OPTIONS', 'access-control-allow-headers': ALLOW_HEADERS, 'access-control-max-age': '600' }, body: '' };
-      }
-      this.record({ method, path, origin, result: 'invalid_origin' });
-      return json(403, { status: 403, type: 'about:blank', title: 'Forbidden' });
+      this.record({ method, path, origin, result: 'preflight_ok' });
+      return { status: 204, headers: { ...extra, 'access-control-allow-methods': 'GET, POST, PUT, OPTIONS', 'access-control-allow-headers': ALLOW_HEADERS, 'access-control-max-age': '600' }, body: '' };
     }
 
     const auth = /^Bearer (.+)$/.exec(headers.authorization ?? '');
     const token = auth ? this.tokens.get(auth[1]) : null;
-    if (foreign) {
-      if (!token) {
-        this.record({ method, path, origin, result: known ? 'unauthorized' : 'invalid_origin' });
-        return known ? json(401, { status: 401, type: 'about:blank', title: 'Unauthorized' }, cors(origin)) : json(403, { status: 403, type: 'about:blank', title: 'Forbidden' });
-      }
-      if (!token.origins.includes(origin)) {
-        this.record({ method, path, origin, result: 'origin_not_bound' });
-        return json(403, { error: 'origin_not_bound' }, known ? cors(origin) : {});
-      }
-    } else if (!token) {
-      return json(401, { status: 401, type: 'about:blank', title: 'Unauthorized' });
+    if (!token) {
+      this.record({ method, path, origin, result: 'unauthorized' });
+      return json(401, { status: 401, type: 'about:blank', title: 'Unauthorized' }, extra);
     }
-    const extra = foreign ? cors(origin) : {};
     const can = (folder, op) => token.grants.some((g) => g.folder === folder && g.operations.includes(op));
     const fail = (status, error) => {
       this.record({ method, path, result: error });
@@ -74,7 +56,7 @@ export class FakeHomefolder {
       const op = m[1];
       this.record({ method, path, op, folder: args.folder, filename: args.filename });
       if (op === 'inspect_token') {
-        const out = { name: token.name, expires_at: null, namespace: 'raw', grants: token.grants, origins: token.origins };
+        const out = { name: token.name, expires_at: null, namespace: 'raw', grants: token.grants };
         if (args.folder) Object.assign(out, { folder: args.folder, permissions: token.grants.filter((g) => g.folder === args.folder).flatMap((g) => g.operations) });
         return json(200, out, extra);
       }

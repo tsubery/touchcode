@@ -11,7 +11,7 @@ import { setLogLevel } from '../src/lib/log.js';
 import { hotp, totp } from '../src/lib/totp.js';
 import { base32Decode, base32Encode } from '../src/lib/base32.js';
 import { parseOtpauthUri, newEntry } from '../src/lib/otpauth.js';
-import { normalizeDomain, hostnameMatches, eligibleTabHostname, suggestDomain } from '../src/lib/domain.js';
+import { normalizeDomain, hostnameMatches, eligibleTabHostname, suggestDomain, selectForSite } from '../src/lib/domain.js';
 import { fromBase64Url, toBase64Url, utf8 } from '../src/lib/bytes.js';
 import * as fmt from '../src/lib/vault-format.js';
 import { HomefolderClient, buildPermissionRequestUrl, parseRedirectResult, encodeFolderPath, validateOrigin } from '../src/providers/homefolder/client.js';
@@ -132,19 +132,17 @@ test('filenames', () => {
 // ---------------------------------------------------------------- homefolder client
 
 test('permission link uses RFC 9396 authorization_details, and redirect parsing', () => {
-  const url = new URL(buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'Touchcode (Chrome)', folder: 'secrets/totp', origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop', redirectUri: 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/', state: 'x'.repeat(20) }));
+  const url = new URL(buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'Touchcode (Chrome)', folder: 'secrets/totp', redirectUri: 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/', state: 'x'.repeat(20) }));
   assert.equal(url.pathname, '/dashboard/permissions/request');
-  assert.deepEqual([...url.searchParams.keys()].sort(), ['authorization_details', 'name', 'origins', 'redirect_uri', 'state']);
+  assert.deepEqual([...url.searchParams.keys()].sort(), ['authorization_details', 'name', 'redirect_uri', 'state']);
   assert.equal(url.searchParams.get('name'), 'Touchcode (Chrome)');
   assert.deepEqual(JSON.parse(url.searchParams.get('authorization_details')), [{ type: 'homefolder_folder', folder: 'secrets/totp', actions: ['list', 'read', 'create'] }]);
-  assert.deepEqual(JSON.parse(url.searchParams.get('origins')), ['chrome-extension://abcdefghijklmnopabcdefghijklmnop']);
   assert.equal(url.searchParams.get('redirect_uri'), 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/');
   assert.equal(url.searchParams.get('state'), 'x'.repeat(20));
   assert.ok(!url.search.includes('template.'), 'the old base64 template scheme is gone');
   // A plain link (no extension hand-off) carries only name and authorization_details.
   const plain = new URL(buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'X', folder: 'a/b' }));
   assert.deepEqual([...plain.searchParams.keys()].sort(), ['authorization_details', 'name']);
-  assert.throws(() => buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'X', folder: 'a/b', redirectUri: 'https://x.chromiumapp.org/', state: 'x'.repeat(20) }), /origin/);
 
   const ok = parseRedirectResult(`https://id.chromiumapp.org/#token=secret-token-123&tenant_origin=${encodeURIComponent('https://me.homefolder.ai')}&state=${'x'.repeat(20)}&expires_at=`, 'x'.repeat(20));
   assert.equal(ok.tenantOrigin, 'https://me.homefolder.ai');
@@ -183,10 +181,10 @@ function fakeKeys() {
   return { evaluatePrf, enroll, only, authenticators };
 }
 
-function setup({ origins = [EXT_ORIGIN], ext = fakeExt() } = {}) {
+function setup({ ext = fakeExt() } = {}) {
   setExtForTests(ext);
   const server = new FakeHomefolder();
-  server.addToken('tok-good-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create'], origins });
+  server.addToken('tok-good-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create'] });
   const fetchImpl = server.fetchAs(EXT_ORIGIN);
   const client = new HomefolderClient({ tenantOrigin: server.tenantOrigin, token: 'tok-good-123', fetchImpl });
   const config = { provider: 'homefolder', tenantOrigin: server.tenantOrigin, folder: 'secrets/totp', token: 'tok-good-123' };
@@ -278,19 +276,11 @@ test('second key and revocation', async () => {
   assert.equal(fmt.activeSlots(env2).filter((s) => s.type === 'recovery-code').length, 1);
 });
 
-test('server enforces token-bound origins', async () => {
-  const { client, server } = setup({ origins: [] });
-  await assert.rejects(client.inspectToken('secrets/totp'), (err) => err.status === 403);
-  // Valid token, origin not bound to it → origin_not_bound (design 8.1).
-  assert.equal(server.log.at(-1).result, 'origin_not_bound');
-  // No valid token and an origin no token knows → invalid_origin.
+test('an unknown token is refused with a readable 401', async () => {
+  const { server } = setup();
   const anon = new HomefolderClient({ tenantOrigin: server.tenantOrigin, token: 'tok-wrong-123', fetchImpl: server.fetchAs(EXT_ORIGIN) });
-  await assert.rejects(anon.inspectToken(), (err) => err.status === 403);
-  assert.equal(server.log.at(-1).result, 'invalid_origin');
-  // Bound origin but a different extension:
-  server.addToken('tok-other-123', { folder: 'x/y', operations: ['read'], origins: ['chrome-extension://pppppppppppppppppppppppppppppppp'] });
-  const other = new HomefolderClient({ tenantOrigin: server.tenantOrigin, token: 'tok-good-123', fetchImpl: server.fetchAs('chrome-extension://pppppppppppppppppppppppppppppppp') });
-  await assert.rejects(other.inspectToken(), (err) => err.status === 403 && err.code === 'origin_not_bound');
+  await assert.rejects(anon.inspectToken(), (err) => err.status === 401);
+  assert.equal(server.log.at(-1).result, 'unauthorized');
 });
 
 // ---------------------------------------------------------------- providers
@@ -314,14 +304,13 @@ async function fakeRemoveLocal(key) {
   await ext().storage.local.remove(key);
 }
 
-test('homefolder check reports permissions and origin binding', async () => {
+test('homefolder check reports permissions', async () => {
   const { server, config, fetchImpl } = setup();
-  assert.equal((await homefolder.check(config, { origin: EXT_ORIGIN, fetchImpl })).level, 'ok');
-  assert.match((await homefolder.check(config, { origin: 'chrome-extension://pppppppppppppppppppppppppppppppp', fetchImpl })).message, /not bound/);
-  server.addToken('tok-broad-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create', 'modify'], origins: [EXT_ORIGIN] });
-  assert.match((await homefolder.check({ ...config, token: 'tok-broad-123' }, { origin: EXT_ORIGIN, fetchImpl })).message, /more permissions than needed \(modify\)/);
-  server.addToken('tok-narrow-123', { folder: 'secrets/totp', operations: ['list', 'read'], origins: [EXT_ORIGIN] });
-  await assert.rejects(homefolder.check({ ...config, token: 'tok-narrow-123' }, { origin: EXT_ORIGIN, fetchImpl }), /missing permissions on secrets\/totp: create/);
+  assert.equal((await homefolder.check(config, { fetchImpl })).level, 'ok');
+  server.addToken('tok-broad-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create', 'modify'] });
+  assert.match((await homefolder.check({ ...config, token: 'tok-broad-123' }, { fetchImpl })).message, /more permissions than needed \(modify\)/);
+  server.addToken('tok-narrow-123', { folder: 'secrets/totp', operations: ['list', 'read'] });
+  await assert.rejects(homefolder.check({ ...config, token: 'tok-narrow-123' }, { fetchImpl }), /missing permissions on secrets\/totp: create/);
 });
 
 test('local backend: immutable files, conflicts, pruning', async () => {
@@ -743,6 +732,28 @@ test('codes take a touch every time: opening for codes never unlocks the setting
   await assert.rejects(vault.current(), /locked/);
   assert.equal((await store.getCache()).version, 2, 'the encrypted cache is still refreshed for offline use');
   assert.equal(store.DEFAULT_SETTINGS.autoLockMinutes, 15);
+});
+
+test('opening on a site keeps only its codes; the rest are dropped and counted', async () => {
+  const { vault, enroll } = setup();
+  const recovery = fmt.newRecoveryCode();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: recovery.bytes });
+  const secrets = ['KRUGS4ZANFZSAYJAORSXG5BAONSWG4TF', 'MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U'];
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('GitHub'), entry('Bank', secrets[0]), entry('Mail', secrets[1])));
+  await vault.mutate('delete', ({ payload }) => {
+    payload.entries.find((e) => e.issuer === 'Mail').deleted = true;
+  });
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  const onSite = await vault.openWithSecurityKey(loaded, RP_ID, { select: selectForSite('login.github.com') });
+  assert.deepEqual(onSite.entries.map((e) => e.issuer), ['GitHub']);
+  assert.equal(onSite.withheld, 1, 'the deleted entry is not counted');
+  assert.ok(secrets.every((x) => !JSON.stringify(onSite).includes(x)), 'nothing returned refers to the other secrets');
+  const viaCode = await vault.openWithRecoveryCode(loaded, recovery.code, { select: selectForSite('github.com') });
+  assert.deepEqual([viaCode.entries.length, viaCode.withheld], [1, 1]);
+  const unknown = await vault.openWithSecurityKey(loaded, RP_ID, { select: selectForSite('nowhere.example') });
+  assert.deepEqual([unknown.entries.length, unknown.withheld], [3, 0], 'a site without codes keeps them all, for one touch');
+  assert.equal((await vault.openWithSecurityKey(loaded, RP_ID)).withheld, undefined);
 });
 
 test('a browser-only key registered again for every browser: other browsers unlock with the shared slot', async () => {

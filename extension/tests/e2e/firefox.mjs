@@ -36,7 +36,8 @@ const port = await new Promise((resolve) => {
   });
 });
 const profileRoot = process.env.GECKO_PROFILE_ROOT ? ['--profile-root', process.env.GECKO_PROFILE_ROOT] : [];
-const driver = spawn(process.env.GECKODRIVER, ['--port', String(port), ...profileRoot], { stdio: ['ignore', 'pipe', 'pipe'] });
+// --allow-system-access: see goto().
+const driver = spawn(process.env.GECKODRIVER, ['--port', String(port), '--allow-system-access', ...profileRoot], { stdio: ['ignore', 'pipe', 'pipe'] });
 process.on('exit', () => driver.kill());
 let driverLog = '';
 driver.stdout.on('data', (d) => (driverLog += d));
@@ -88,8 +89,27 @@ let failed = false;
 const js = (fn, ...args) => wd('POST', `${S}/execute/sync`, { script: `return (${fn}).apply(null, arguments)`, args });
 // Focused like a window the person just opened: Firefox refuses WebAuthn
 // requests from a page that is not in the active, focused tab.
+// Recent Firefox (162 at least) refuses WebDriver navigation to moz-extension://
+// pages; the browser window itself (chrome context) may still open them.
 async function goto(url) {
-  await wd('POST', `${S}/url`, { url });
+  try {
+    await wd('POST', `${S}/url`, { url });
+  } catch (err) {
+    if (!/is not allowed in this context/.test(err.message)) throw err;
+    await wd('POST', `${S}/moz/context`, { context: 'chrome' });
+    try {
+      await wd('POST', `${S}/execute/sync`, { script: 'openTrustedLinkIn(arguments[0], "current");', args: [url] });
+    } finally {
+      await wd('POST', `${S}/moz/context`, { context: 'content' });
+    }
+    const until = Date.now() + 15_000;
+    for (;;) {
+      const loaded = await wd('POST', `${S}/execute/sync`, { script: 'return location.href === arguments[0] && document.readyState === "complete";', args: [url] }).catch(() => false);
+      if (loaded) break;
+      assert.ok(Date.now() < until, `timed out opening ${url}`);
+      await new Promise((res) => setTimeout(res, 100));
+    }
+  }
   await wd('POST', `${S}/window`, { handle: await wd('GET', `${S}/window`) });
 }
 async function find(css) {

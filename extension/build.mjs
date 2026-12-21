@@ -21,9 +21,11 @@ const assert = (c, m) => {
 };
 
 // ---- pinned Chrome extension ID -------------------------------------------
-// The manifest "key" (public key only) fixes the unpacked extension's ID, so an
-// origin bound to a provider token survives reinstalls. The private key is
-// not needed for unpacked loading and is discarded.
+// The manifest "key" (public key only) fixes the unpacked extension's ID in
+// every install, which keeps the sign-in redirect URL (<id>.chromiumapp.org)
+// stable and lets keys enrolled under the extension ID (the WebAuthn fallback)
+// work in every Chrome. The private key is not needed for unpacked loading and
+// is discarded.
 const keyFile = join(root, 'chrome-public-key.txt');
 if (!existsSync(keyFile)) {
   const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -87,9 +89,8 @@ const common = {
   // No default_popup: the toolbar button opens the codes window (background.js).
   action: { default_title: 'Touchcode: get a code', default_icon: Object.fromEntries(ICON_SIZES.map((s) => [String(s), `icons/icon-${s}.png`])) },
   options_ui: { page: 'vault.html', open_in_tab: true },
-  // Cloud providers are called over CORS from the extension origin (Homefolder
-  // binds its token to that origin); a provider without CORS needs its API host
-  // added here. activeTab+scripting only for Fill.
+  // Cloud providers are called over CORS from the extension origin; a provider
+  // without CORS needs its API host added here. activeTab+scripting only for Fill.
   permissions: ['storage', 'alarms', 'activeTab', 'scripting', 'identity'],
   // Only a reserved name that never resolves: it lets keys use the shared
   // WebAuthn relying party ID (see SHARED_RP_ID in src/lib/webauthn.js).
@@ -143,4 +144,4 @@ log(`Chrome extension ID: ${chromeId}`);
 log(`Chrome origin:       chrome-extension://${chromeId}`);
 log(`Chrome redirect:     https://${chromeId}.chromiumapp.org/`);
 log('Firefox origin:      moz-extension://<random per install> (shown on the vault page)');
-writeFileSync(join(dist, 'ids.json'), JSON.stringify({ chromeId, chromeOrigin: `chrome-extension://${chromeId}`, chromeRedirect: `https://${chromeId}.chromiumapp.org/` }, null, 2));
+writeFileSync(join(dist, 'ids.json'), JSON.stringify({ chromeId, chromeRedirect: `https://${chromeId}.chromiumapp.org/` }, null, 2));

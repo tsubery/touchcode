@@ -35,7 +35,6 @@ async function withKey(fn) {
 // What a provider's connect methods and check() may use from this page.
 function providerEnv() {
   return {
-    origin: location.origin,
     clientName: `Touchcode (${browserLabel()})`,
     redirectUri: () => ext().identity.getRedirectURL(),
     launchWebAuthFlow: (url) => ext().identity.launchWebAuthFlow({ url, interactive: true }),
@@ -76,7 +75,6 @@ function renderStorage() {
 
 // Each provider declares its ways to connect; each becomes a small form.
 function renderProviderForms() {
-  $('#my-origin').textContent = location.origin;
   const box = $('#providers');
   box.replaceChildren();
   for (const provider of cloudProviders()) {
