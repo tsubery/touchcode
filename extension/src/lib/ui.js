@@ -69,6 +69,7 @@ export async function busy(button, statusNode, fn) {
 // shows it, and stop.revealAll(on) shows or hides them all.
 export function renderCodeList(container, entries, { actions, emptyText = 'No codes yet.', concealed = false } = {}) {
   container.replaceChildren();
+  container.classList.add('code-list');
   const stop = () => {
     stopped = true;
   };

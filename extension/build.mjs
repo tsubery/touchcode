@@ -143,5 +143,5 @@ for (const [target, manifest] of Object.entries(manifests)) {
 log(`Chrome extension ID: ${chromeId}`);
 log(`Chrome origin:       chrome-extension://${chromeId}`);
 log(`Chrome redirect:     https://${chromeId}.chromiumapp.org/`);
-log('Firefox origin:      moz-extension://<random per install> (shown on the vault page)');
+log('Firefox origin:      moz-extension://<random per install>');
 writeFileSync(join(dist, 'ids.json'), JSON.stringify({ chromeId, chromeRedirect: `https://${chromeId}.chromiumapp.org/` }, null, 2));

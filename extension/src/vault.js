@@ -224,8 +224,9 @@ const SLOT_TYPE_NAMES = { 'fido2-prf': 'Security key', 'recovery-code': 'Recover
 async function renderUnlocked({ envelope, payload, session }) {
   show($('#v-unlocked'));
   const usedSlot = envelope.slots.find((s) => s.id === session.slotId);
-  $('#v-meta').textContent = `Version ${envelope.version}, saved ${payload.saved_at ?? envelope.created_at} by ${payload.saved_by ?? 'unknown'}. ${payload.entries.length} code(s).${usedSlot ? ` Unlocked with “${usedSlot.label}”.` : ''}`;
   const entries = payload.entries.filter((e) => !e.deleted).sort((a, b) => displayName(a).localeCompare(displayName(b)));
+  const saved = new Date(payload.saved_at ?? envelope.created_at);
+  $('#v-meta').textContent = `Version ${envelope.version}, saved on ${saved.toLocaleDateString(undefined, { dateStyle: 'medium' })} at ${saved.toLocaleTimeString(undefined, { timeStyle: 'short' })} by ${payload.saved_by ?? 'unknown'}. ${entries.length} ${entries.length === 1 ? 'code' : 'codes'}.${usedSlot ? ` Unlocked with “${usedSlot.label}”.` : ''}`;
   // Hidden until asked for, so the page can be open (or shared on screen) without showing codes.
   stopCodes = renderCodeList($('#codes'), entries, {
     concealed: true,
@@ -259,7 +260,7 @@ async function renderUnlocked({ envelope, payload, session }) {
       const isRevoked = revoked.has(slot.id);
       const manageable = !isRevoked && slot.type !== 'recovery-code';
       return el('tr', { dataset: { slotId: slot.id, slotType: slot.type } },
-        el('td', {}, slot.label, slot.id === session.slotId ? el('span', { class: 'pill' }, ' in use') : null, isRevoked ? el('span', { class: 'pill' }, ' revoked') : null),
+        el('td', {}, slot.label, slot.id === session.slotId ? el('span', { class: 'pill' }, 'in use') : null, isRevoked ? el('span', { class: 'pill' }, 'revoked') : null),
         el('td', {}, SLOT_TYPE_NAMES[slot.type]),
         el('td', { class: 'small' }, await where(slot)),
         el('td', { class: 'small muted' }, slot.created_at.slice(0, 10)),

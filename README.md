@@ -2,14 +2,42 @@
 
 *Rolling codes at a touch.*
 
-A browser extension for Chrome/Edge and Firefox that generates two-factor (TOTP) codes from an **end-to-end encrypted vault**. The vault is unlocked with **FIDO2 fingerprint security keys**, using the WebAuthn PRF extension (CTAP2 `hmac-secret`).
+**Your two-factor codes, locked to a key you carry.** Touchcode is a browser extension for Chrome, Edge and Firefox. It keeps your TOTP codes in an end-to-end encrypted vault that only your FIDO2 security key can open, and it asks for a touch every time you need a code.
 
-- **Every code takes a touch.** The toolbar button asks for your fingerprint each time; the decrypted vault lives only in that small window until it closes.
-- Codes are filled **only on the domains you bind them to**, so a phishing site gets nothing.
-- Enroll **several security keys**, such as an everyday key and a spare, and name each one. A recovery code opens the vault if every key is lost, and so can an **SSH key backup**: a code encrypted to your SSH public key with [age](https://age-encryption.org).
-- The vault lives **in the browser** by default. Optionally, a **cloud storage provider** keeps it in sync across browsers and backed up. Homefolder is the first provider, and more can be added ([`docs/STORAGE-PROVIDERS.md`](docs/STORAGE-PROVIDERS.md)).
-- **Export** the whole encrypted vault to a file, and **import** it into another browser or provider. Providers and files only ever hold ciphertext.
-- **Add codes** from a QR image (file or pasted screenshot), the webcam, an `otpauth://` link or the secret itself. **Bulk import** codes from other authenticator apps' export files, starting with LastPass Authenticator.
+<table>
+  <tr>
+    <td valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/codes-window-dark.png"><img src="docs/screenshots/codes-window.png" width="380" alt="The codes window on login.northwind.example: one code, with a Fill button, and the other five codes behind “Show other codes · unlock again”"></picture></td>
+    <td valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/codes-window-all-dark.png"><img src="docs/screenshots/codes-window-all.png" width="380" alt="The same window after a second touch, with every code listed"></picture></td>
+  </tr>
+  <tr>
+    <td><em>Click the toolbar button and touch your key: only this site's code is decrypted and kept. Press <strong>Fill</strong>.</em></td>
+    <td><em>The rest are one more touch away, and the window forgets them all within two minutes.</em></td>
+  </tr>
+</table>
+
+## Why Touchcode
+
+- **A touch for every code.** Getting a code never relies on an unlocked session. Each time, your key decrypts the vault (WebAuthn PRF, CTAP2 `hmac-secret`) into one small window, which closes after a fill, a copy or two minutes.
+- **Only this site's code.** On a site that has a code, the others are dropped from memory right after decrypting. See [what that protects against, and what it doesn't](#malware-what-the-touch-limits).
+- **Phishing-resistant fill.** Each code is bound to its domains and is filled only there. The fill script re-checks the page's hostname before typing, so a lookalike site gets nothing.
+- **No server to trust.** The vault lives in your browser. Cloud sync is optional, and the provider only ever stores ciphertext. Homefolder is the first provider, and adding others is straightforward ([`docs/STORAGE-PROVIDERS.md`](docs/STORAGE-PROVIDERS.md)).
+- **Hard to lock yourself out.** Enroll several keys, such as an everyday key and a spare, and name each one. A recovery code opens the vault if every key is lost, and so can an **SSH key backup**: a code encrypted to your SSH public key with [age](https://age-encryption.org).
+- **Bring your codes, take your vault.** Add codes from a QR image (file or pasted screenshot), the webcam, an `otpauth://` link or the secret. Bulk import from LastPass Authenticator. Export the whole encrypted vault to a file, and import it into another browser or provider.
+- **Small enough to read.** Plain ES modules with no framework. The only third-party code is jsQR, pinned by its hash.
+
+### Codes stay hidden until you ask
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/vault-dark.png"><img src="docs/screenshots/vault.png" width="712" alt="The vault page: six codes listed by name and domain, all hidden except one"></picture>
+
+The vault page lists your codes by name and domain, without showing them. Click one to show it, and click it again to copy. You can share your screen with the page open, and the page locks itself after 15 minutes.
+
+### Add a code in seconds
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/add-code-dark.png"><img src="docs/screenshots/add-code.png" width="712" alt="The Add code panel with the Secret tab open: issuer, account, secret, and a domain guessed from the issuer"></picture>
+
+Scan a QR screenshot or hold the code up to your webcam, paste an `otpauth://` link, or type the secret. The domain is guessed from the issuer: check it, since that's where the code may be filled.
+
+<sub>Screenshots show a throwaway vault with made-up accounts. `npm run screenshots` regenerates them.</sub>
 
 ## Contents
 
@@ -26,6 +54,7 @@ A browser extension for Chrome/Edge and Firefox that generates two-factor (TOTP)
 | `extension/tests/age.test.mjs` | age encryption to SSH keys, checked against Node's crypto and the real `age` and `ssh-keygen` tools |
 | `extension/tests/e2e/run.mjs` | Real Chromium + virtual FIDO2 key with PRF + fake Homefolder over HTTP |
 | `extension/tests/e2e/firefox.mjs` | Real Firefox through geckodriver + WebDriver virtual key with PRF |
+| `extension/scripts/screenshots.mjs` | Regenerates `docs/screenshots/` from a demo vault, light and dark |
 | `extension/tests/fake-homefolder.mjs` | Fake Homefolder tenant: the API calls the extension makes, over CORS |
 
 ## Build and test
@@ -35,6 +64,7 @@ cd extension
 npm test           # unit tests (Node 20+)
 npm run build      # dist/chrome, dist/firefox, zips; prints the Chrome extension ID
 npm run test:e2e   # needs Playwright + Chromium; TC_E2E_VERBOSE=1 for full logs
+npm run screenshots  # README screenshots, also with Playwright + Chromium
 npm run build && GECKODRIVER=/path/to/geckodriver node tests/e2e/firefox.mjs
                    # Firefox; for Ubuntu's snap Firefox add GECKO_PROFILE_ROOT=~/snap/firefox/common/tmp
 ```
