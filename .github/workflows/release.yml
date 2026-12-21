@@ -1,0 +1,149 @@
+# Publishes a GitHub release with a packed extension per browser when a
+# version tag (v1.2.3, or v1.2.3-beta.1 for a prerelease) is pushed. The tag
+# must match extension/package.json, and every CI job must pass first.
+#
+# Secrets:
+#   CHROME_CRX_KEY  (required) PEM private key matching extension/chrome-public-key.txt,
+#                   which signs the .crx; made by: node scripts/crx.mjs keygen <file>
+#   AMO_API_KEY, AMO_API_SECRET  (optional) addons.mozilla.org API credentials: with
+#                   them the .xpi is signed by Mozilla (unlisted), so release Firefox
+#                   installs it; without them it is published unsigned.
+#
+# GitHub only: Gitea Actions also reads .github/workflows, so each job checks
+# the server.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    if: github.server_url == 'https://github.com'
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build and publish
+    needs: ci
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write      # create the release
+      id-token: write      # sign the provenance attestation
+      attestations: write
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install zip
+        run: ../.github/scripts/apt-install.sh zip
+
+      - name: Check the tag against package.json
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match extension/package.json version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: node build.mjs
+
+      - name: Pack and sign the Chrome extension
+        env:
+          CHROME_CRX_KEY: ${{ secrets.CHROME_CRX_KEY }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CHROME_CRX_KEY" ]; then
+            echo "::error::Set the CHROME_CRX_KEY secret to the private key that matches extension/chrome-public-key.txt"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/chrome-key.pem"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$CHROME_CRX_KEY" > "$key")
+          node scripts/crx.mjs "dist/touchcode-chrome-$VERSION.zip" "$key" "dist/touchcode-$VERSION.crx" chrome-public-key.txt
+
+      - name: Sign the Firefox extension with addons.mozilla.org
+        id: firefox
+        env:
+          AMO_API_KEY: ${{ secrets.AMO_API_KEY }}
+          AMO_API_SECRET: ${{ secrets.AMO_API_SECRET }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AMO_API_KEY" ] || [ -z "$AMO_API_SECRET" ]; then
+            echo "::warning::No AMO_API_KEY/AMO_API_SECRET: the Firefox package is published unsigned"
+            cp "dist/touchcode-firefox-$VERSION.zip" "dist/touchcode-$VERSION-unsigned.xpi"
+            echo "file=touchcode-$VERSION-unsigned.xpi" >> "$GITHUB_OUTPUT"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          npx --yes web-ext@10 sign --source-dir dist/firefox --artifacts-dir "$RUNNER_TEMP/amo" \
+            --channel unlisted --api-key "$AMO_API_KEY" --api-secret "$AMO_API_SECRET"
+          mv "$RUNNER_TEMP"/amo/*.xpi "dist/touchcode-$VERSION.xpi"
+          echo "file=touchcode-$VERSION.xpi" >> "$GITHUB_OUTPUT"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checksums
+        working-directory: extension/dist
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          XPI: ${{ steps.firefox.outputs.file }}
+        run: sha256sum "touchcode-$VERSION.crx" "$XPI" | tee SHA256SUMS
+
+      # Lets anyone check that a download was built here, from this tag:
+      #   gh attestation verify <file> --repo <owner>/<repo>
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            extension/dist/touchcode-${{ steps.version.outputs.version }}.crx
+            extension/dist/${{ steps.firefox.outputs.file }}
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          XPI: ${{ steps.firefox.outputs.file }}
+          XPI_SIGNED: ${{ steps.firefox.outputs.signed }}
+        run: |
+          set -euo pipefail
+          if [ "$XPI_SIGNED" = true ]; then
+            firefox="Firefox 128+ (150+ to share keys with other browsers). Signed by Mozilla: open the file in Firefox to install it."
+          else
+            firefox="Firefox 128+ (150+ to share keys with other browsers). **Unsigned**: release Firefox only loads it as a temporary add-on, from \`about:debugging\`."
+          fi
+          cat > "$RUNNER_TEMP/notes.md" <<NOTES
+          ## Packages
+
+          | File | For |
+          |---|---|
+          | \`touchcode-$VERSION.crx\` | Chrome and Edge 118+. On Linux, turn on Developer mode in \`chrome://extensions\` and drag the file onto the page. Chrome on Windows and macOS installs extensions from outside the Chrome Web Store only through enterprise policy; otherwise extract it with \`unzip\` (it warns about the signed header at the start, which is expected) and use **Load unpacked**. |
+          | \`$XPI\` | $firefox |
+          | \`SHA256SUMS\` | Checksums: \`sha256sum -c SHA256SUMS\` |
+
+          Each package has a build provenance attestation: \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`.
+
+          NOTES
+          prerelease=()
+          if [[ "$VERSION" == *-* ]]; then prerelease=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" \
+            --verify-tag \
+            --title "Touchcode $VERSION" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            --generate-notes \
+            "${prerelease[@]}" \
+            "dist/touchcode-$VERSION.crx" \
+            "dist/$XPI" \
+            dist/SHA256SUMS

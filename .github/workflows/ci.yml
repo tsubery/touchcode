@@ -4,9 +4,12 @@
 name: CI
 
 on:
+  # Branches only: a version tag runs these jobs through release.yml instead.
   push:
+    branches: ['**']
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

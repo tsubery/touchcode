@@ -3,13 +3,14 @@
 //   node build.mjs            build both
 //   node build.mjs --no-zip   skip zips
 // No dependencies beyond Node 20+.
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { SHARED_RP_ORIGIN_PATTERN } from './src/lib/webauthn.js';
+import { extensionId } from './scripts/crx.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const src = join(root, 'src');
@@ -24,18 +25,12 @@ const assert = (c, m) => {
 // The manifest "key" (public key only) fixes the unpacked extension's ID in
 // every install, which keeps the sign-in redirect URL (<id>.chromiumapp.org)
 // stable and lets keys enrolled under the extension ID (the WebAuthn fallback)
-// work in every Chrome. The private key is not needed for unpacked loading and
-// is discarded.
+// work in every Chrome. Only the release's .crx needs the private key
+// (scripts/crx.mjs); a .crx signed with any other key gets another ID.
 const keyFile = join(root, 'chrome-public-key.txt');
-if (!existsSync(keyFile)) {
-  const { publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  writeFileSync(keyFile, publicKey.export({ type: 'spki', format: 'der' }).toString('base64') + '\n');
-  log('generated new Chrome public key', keyFile);
-}
+assert(existsSync(keyFile), 'chrome-public-key.txt is missing; restore it, or make a new key with node scripts/crx.mjs keygen <private-key.pem> (this changes the extension ID)');
 const chromeKey = readFileSync(keyFile, 'utf8').trim();
-const chromeId = [...createHash('sha256').update(Buffer.from(chromeKey, 'base64')).digest('hex').slice(0, 32)]
-  .map((h) => String.fromCharCode('a'.charCodeAt(0) + parseInt(h, 16)))
-  .join('');
+const chromeId = extensionId(Buffer.from(chromeKey, 'base64'));
 assert(/^[a-p]{32}$/.test(chromeId), 'chrome id');
 
 // ---- icons (tiny PNG encoder, no deps) --------------------------------------
