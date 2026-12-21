@@ -54,6 +54,7 @@ Scan a QR screenshot or hold the code up to your webcam, paste an `otpauth://` l
 | `extension/tests/age.test.mjs` | age encryption to SSH keys, checked against Node's crypto and the real `age` and `ssh-keygen` tools |
 | `extension/tests/e2e/run.mjs` | Real Chromium + virtual FIDO2 key with PRF + fake Homefolder over HTTP |
 | `extension/tests/e2e/firefox.mjs` | Real Firefox through geckodriver + WebDriver virtual key with PRF |
+| `extension/scripts/crx.mjs` | Packs and signs the Chrome `.crx` (CRX3) for releases, and makes a new signing key |
 | `extension/scripts/screenshots.mjs` | Regenerates `docs/screenshots/` from a demo vault, light and dark |
 | `extension/tests/fake-homefolder.mjs` | Fake Homefolder tenant: the API calls the extension makes, over CORS |
 
@@ -69,10 +70,24 @@ npm run build && GECKODRIVER=/path/to/geckodriver node tests/e2e/firefox.mjs
                    # Firefox; for Ubuntu's snap Firefox add GECKO_PROFILE_ROOT=~/snap/firefox/common/tmp
 ```
 
+### Releases
+
+Bump `version` in `extension/package.json`, commit, then push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`. The release workflow (`.github/workflows/release.yml`) runs every CI job and checks that the tag matches the version. Then it publishes a GitHub release with build provenance attestations and `SHA256SUMS` for:
+
+- `touchcode-<version>.crx`: the Chrome extension, signed by `scripts/crx.mjs` (no dependencies; its output matches Chromium's own packer byte for byte). The signing key comes from the `CHROME_CRX_KEY` repository secret. It must match `chrome-public-key.txt`, because Chrome takes the extension ID from the signing key; the release fails if it doesn't.
+- `touchcode-<version>.xpi`: the Firefox extension, signed by addons.mozilla.org (unlisted) when the `AMO_API_KEY` and `AMO_API_SECRET` secrets hold AMO API credentials. Without them it is published unsigned, as `touchcode-<version>-unsigned.xpi`.
+
+A tag with a hyphen, such as `v0.2.0-beta.1`, makes a prerelease. `node scripts/crx.mjs keygen <private-key.pem>` makes a new Chrome signing key and replaces `chrome-public-key.txt`, which changes the extension ID.
+
 ## Install
 
-- **Chrome / Edge:** open `chrome://extensions`, turn on Developer mode, choose "Load unpacked", and pick `extension/dist/chrome`. The manifest pins the ID, so it is the same in every install: `lkjkaekmepablccpneilchmeihgmolfn`. That keeps the sign-in redirect stable, and lets keys enrolled under the extension ID work in every Chrome. `npm run build` prints it again. `chrome-public-key.txt` defines it, so keep that file.
-- **Firefox (128+):** open `about:debugging`, then "This Firefox", then "Load Temporary Add-on", and pick `extension/dist/firefox/manifest.json`. A permanent install needs AMO signing. Firefox gives each install a random `moz-extension://<uuid>` address.
+Get the packed extension from the repository's Releases page, or build it yourself with `npm run build`, which writes `extension/dist/`. Each release lists SHA-256 checksums and has a build provenance attestation: `gh attestation verify <file> --repo tsubery/touchcode` checks that the file was built by this repository's release workflow.
+
+- **Chrome / Edge:**
+  - **On Linux,** open `chrome://extensions`, turn on Developer mode and drag the `.crx` onto the page.
+  - **On Windows and macOS,** Chrome installs extensions from outside the Chrome Web Store only through enterprise policy. Instead, extract the `.crx` with `unzip` (it warns about the signed header at the start, which is expected), or use `extension/dist/chrome` from a build. Then turn on Developer mode, choose "Load unpacked" and pick that folder.
+  - The manifest pins the ID, so it is the same in every install: `jenfdmmcojbdcmfeenjdibkfnhfdfmdj`. That keeps the sign-in redirect stable, and lets keys enrolled under the extension ID work in every Chrome. `npm run build` prints it again. `chrome-public-key.txt` defines it, so keep that file.
+- **Firefox (128+):** open the signed `.xpi` in Firefox to install it. An unsigned `.xpi` or a build loads only as a temporary add-on: open `about:debugging`, then "This Firefox", then "Load Temporary Add-on", and pick the `.xpi` or `extension/dist/firefox/manifest.json`. Firefox gives each install a random `moz-extension://<uuid>` address.
 
 ## First run
 
