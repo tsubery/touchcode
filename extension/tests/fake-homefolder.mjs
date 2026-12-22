@@ -1,5 +1,7 @@
 // In-memory Homefolder tenant implementing the parts of the real contract the
-// extension uses, answering CORS so a browser extension can call it. Used by
+// extension uses, including the parts that break the extension when ignored:
+// which permission links are refused, and which origins get CORS (see "Browser
+// apps" and "Browser extensions" in https://homefolder.ai/llms.txt). Used by
 // unit tests (as a fetch implementation) and by the E2E test (as a real HTTP
 // server).
 import { createHash } from 'node:crypto';
@@ -10,15 +12,33 @@ const ALLOW_HEADERS = 'authorization, content-type, content-disposition, content
 export class FakeHomefolder {
   constructor({ tenantOrigin = 'https://me.homefolder.test', verbose = false } = {}) {
     this.tenantOrigin = tenantOrigin;
-    this.tokens = new Map(); // token -> { name, grants: [{folder, operations}] }
+    this.tokens = new Map(); // token -> { name, grants: [{folder, operations}], origins: [] }
     this.files = new Map(); // `${folder}/${filename}` -> { bytes, final }
     this.log = [];
     this.verbose = verbose;
     this.hooks = {};
   }
 
-  addToken(token, { name = 'test', folder, operations }) {
-    this.tokens.set(token, { name, grants: [{ folder, scope: 'exact', operations }] });
+  addToken(token, { name = 'test', folder, operations, origins = [] }) {
+    this.tokens.set(token, { name, grants: [{ folder, scope: 'exact', operations }], origins });
+  }
+
+  // GET /dashboard/permissions/request, approved at once by the owner.
+  approve(params) {
+    const refuse = (message) => ({ status: 400, headers: { 'content-type': 'text/plain' }, body: message });
+    const origins = JSON.parse(params.get('origins') ?? '[]');
+    const redirect = params.get('redirect_uri');
+    const extensionId = /^https:\/\/([a-p]{32})\.chromiumapp\.org\/$/.exec(redirect)?.[1];
+    const listed = extensionId ? origins.includes(`chrome-extension://${extensionId}`) : origins.some((o) => o.startsWith('moz-extension://'));
+    if (redirect && !listed) return refuse('redirect_uri belongs to an extension that origins does not list. Add its chrome-extension:// or moz-extension:// origin.');
+    if (redirect && !/^[A-Za-z0-9_-]{16,128}$/.test(params.get('state') ?? '')) return refuse('state');
+    const [detail] = JSON.parse(params.get('authorization_details'));
+    const token = `tok-approved-${this.tokens.size}`;
+    this.addToken(token, { name: params.get('name'), folder: detail.folder, operations: detail.actions, origins });
+    this.record({ path: '/dashboard/permissions/request', result: 'approved' });
+    if (!redirect) return { status: 200, headers: { 'content-type': 'text/plain' }, body: token };
+    const reply = new URLSearchParams({ token, tenant_origin: this.tenantOrigin, state: params.get('state'), expires_at: '' });
+    return { status: 302, headers: { location: `${redirect}#${reply}` }, body: '' };
   }
 
   record(entry) {
@@ -31,6 +51,12 @@ export class FakeHomefolder {
     const origin = headers.origin;
     const cors = (o) => (o ? { 'access-control-allow-origin': o, vary: 'Origin', 'access-control-expose-headers': 'etag, preference-applied, retry-after, x-request-id' } : {});
     const json = (status, obj, extra = {}) => ({ status, headers: { 'content-type': 'application/json', ...extra }, body: JSON.stringify(obj) });
+    if (method === 'GET' && path.startsWith('/dashboard/permissions/request?')) return this.approve(new URL(path, this.tenantOrigin).searchParams);
+    const foreign = origin && origin !== this.tenantOrigin;
+    if (foreign && ![...this.tokens.values()].some((t) => t.origins.includes(origin))) {
+      this.record({ method, path, origin, result: 'invalid_origin' });
+      return json(403, { error: 'invalid_origin' });
+    }
     const extra = cors(origin);
 
     if (method === 'OPTIONS') {
@@ -44,6 +70,10 @@ export class FakeHomefolder {
       this.record({ method, path, origin, result: 'unauthorized' });
       return json(401, { status: 401, type: 'about:blank', title: 'Unauthorized' }, extra);
     }
+    if (foreign && !token.origins.includes(origin)) {
+      this.record({ method, path, origin, result: 'origin_not_bound' });
+      return json(403, { error: 'origin_not_bound' }, extra);
+    }
     const can = (folder, op) => token.grants.some((g) => g.folder === folder && g.operations.includes(op));
     const fail = (status, error) => {
       this.record({ method, path, result: error });
@@ -56,7 +86,7 @@ export class FakeHomefolder {
       const op = m[1];
       this.record({ method, path, op, folder: args.folder, filename: args.filename });
       if (op === 'inspect_token') {
-        const out = { name: token.name, expires_at: null, namespace: 'raw', grants: token.grants };
+        const out = { name: token.name, expires_at: null, namespace: 'raw', grants: token.grants, origins: token.origins };
         if (args.folder) Object.assign(out, { folder: args.folder, permissions: token.grants.filter((g) => g.folder === args.folder).flatMap((g) => g.operations) });
         return json(200, out, extra);
       }
@@ -118,7 +148,9 @@ export class FakeHomefolder {
       for await (const c of req) chunks.push(c);
       const headers = Object.fromEntries(Object.entries(req.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(', ') : v]));
       try {
-        const out = await this.handle(req.method, new URL(req.url, 'http://x').pathname, headers, new Uint8Array(Buffer.concat(chunks)));
+        const url = new URL(req.url, 'http://x');
+        const path = url.pathname.startsWith('/dashboard/') ? url.pathname + url.search : url.pathname;
+        const out = await this.handle(req.method, path, headers, new Uint8Array(Buffer.concat(chunks)));
         res.writeHead(out.status, { 'x-request-id': `fake-${this.log.length}`, ...out.headers });
         res.end(out.body);
       } catch (err) {

@@ -64,6 +64,8 @@ async function shoot(scheme) {
       await page.fill('#add-uri', `otpauth://totp/${encodeURIComponent(issuer)}:${encodeURIComponent(account)}?secret=${secret}&issuer=${encodeURIComponent(issuer)}`);
       await page.dispatchEvent('#add-uri', 'input');
       await page.fill('#add-domains', domain);
+      // With autofill on, the codes window would fill the page and close.
+      if (issuer === ACCOUNTS[0][0]) await page.uncheck('#add-autofill');
       await page.click('#add');
       await page.waitForFunction((n) => document.querySelectorAll('#codes .code-row').length === n, before + 1);
     }
@@ -82,7 +84,7 @@ async function shoot(scheme) {
     await page.mouse.move(0, 0);
     await freshPeriod();
     await page.waitForTimeout(1100);
-    await page.screenshot({ path: join(out, `vault${suffix}.png`), clip: await cardClip('#v-meta', '#add-open') });
+    await page.screenshot({ path: join(out, `vault${suffix}.png`), clip: await cardClip('.vault-head', '#add-open') });
 
     // Add code, with a secret typed in and the domain guessed from the issuer.
     await page.click('#add-open');

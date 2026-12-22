@@ -80,9 +80,11 @@ Check that the slot's `id` is not listed in `revoked_slot_ids`; revoked backups 
     "id": "<b64url>", "issuer": "GitHub", "account": "alice",
     "secret": "<base32, normalized>", "algorithm": "SHA1|SHA256|SHA512",
     "digits": 6, "period": 30,
-    "domains": ["github.com"],                // autofill only on these and their subdomains
+    "domains": ["github.com"],                // filled only on these and their subdomains
+    "autofill_off": [],                       // optional; those of "domains" filled only on a click
     "created_at": "...", "updated_at": "..."
   }],
+  "key_models": { "<slot id>": "<AAGUID>" },   // optional; the model of each security key, for display
   "pad": "    "                               // spaces so the plaintext is a multiple of 1024 bytes
 }
 ```

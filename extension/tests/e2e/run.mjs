@@ -97,14 +97,20 @@ try {
     dialogs.push(`${d.type()}: ${d.message()}`);
     await (d.type() === 'prompt' ? d.accept(answers.shift() ?? '') : d.accept());
   });
+  const usedKey = () => page.evaluate(() => [...document.querySelectorAll('#slots tr')].find((r) => /in use/.test(r.textContent))?.dataset.slotName);
   const openStorage = () => page.locator('#storage').evaluate((d) => (d.open = true));
   // The toolbar button's activeTab grant is what lets the codes window read its
   // tab's URL; Playwright cannot press that button, so codes.html?tab=… gets a stub.
   await page.addInitScript(() => {
     if (location.pathname.endsWith('/codes.html') && location.search.includes('tab=')) {
       chrome.tabs.get = async (id) => ({ id, url: 'https://login.example.com/' });
+      chrome.scripting.executeScript = async ({ func, args }) => [{ result: await window.runInSite(func.toString(), args) }];
+      window.close = () => (window.closeCalls = (window.closeCalls ?? 0) + 1);
     }
   });
+  // Runs the real fill function in the real page, as scripting.executeScript would.
+  let site = null;
+  await page.exposeFunction('runInSite', (src, args) => site.evaluate(([f, a]) => eval(`(${f})`)(...a), [src, args]));
   const signCount = async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials.reduce((n, c) => n + c.signCount, 0);
   const waitStatus = async (re) => {
     await page.waitForFunction((src) => new RegExp(src).test(document.querySelector('#status')?.textContent ?? ''), re.source);
@@ -132,7 +138,7 @@ try {
   await page.fill('#create-confirm', recoveryCode.split('-').pop());
   await page.click('#create-finish');
   await page.locator('#v-unlocked').waitFor({ state: 'visible' });
-  assert.match(await page.textContent('#v-meta'), /Unlocked with “Virtual key”/);
+  assert.equal(await usedKey(), 'Virtual key');
   step('vault created in browser storage with the virtual key, refusing to enroll it twice');
 
   // 3. Add a code from a QR image and compare it with an independent computation.
@@ -163,7 +169,7 @@ try {
   await page.click('#slots button.rename');
   await waitStatus(/renamed/);
   assert.match(await page.textContent('#slots'), /Blue key/);
-  assert.equal(await page.textContent('#slots tr[data-slot-type="fido2-prf"] td:nth-child(3)'), 'this browser only', 'without the shared relying party the key is browser-only');
+  assert.match(await page.locator('#slots .one-browser').getAttribute('title'), /^Works only in Chrome or Edge \(this one\)/, 'without the shared relying party the key is browser-only');
   assert.match(await page.textContent('#keys-access'), /no site access to touchcode\.invalid/);
   step('key renamed');
 
@@ -172,12 +178,18 @@ try {
   assert.equal(await hasSharedAccess(), true);
   await page.click('#slots button.share');
   await waitStatus(/now works in Chrome, Edge and Firefox/);
-  const scopes = await page.locator('#slots tr[data-slot-type="fido2-prf"] td:nth-child(3)').allTextContents();
-  assert.deepEqual(scopes, ['this browser only', 'any browser']);
+  await page.locator('#slots tr[data-slot-type="fido2-prf"]').nth(1).waitFor();
+  const models = await page.locator('#slots tr[data-slot-type="fido2-prf"] code').allTextContents();
+  assert.equal(models.length, 2);
+  assert.match(models[0], /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  assert.equal(models[0], models[1], 'one key, registered twice, has one model');
+  assert.equal(await page.locator('#slots .one-browser').count(), 1, 'only the older entry has the warning');
   assert.equal(await page.locator('#slots button.share').count(), 0, 'no second offer once shared');
   assert.ok(await page.locator('#keys-access').isHidden(), 'no access warning once access is back');
   await page.click('#lock');
   await page.locator('#v-locked').waitFor({ state: 'visible' });
+  assert.equal(await page.innerText('.vault-head > div'), 'Vault Locked');
+  assert.equal(await page.isVisible('#lock'), false);
   assert.match(await page.textContent('#locked-keys'), /^Keys enrolled in this browser: “Blue key”\.$/);
   await page.click('#unlock-key');
   await page.locator('#v-unlocked').waitFor({ state: 'visible' });
@@ -192,12 +204,25 @@ try {
   assert.ok(!exportedText.includes(SECRET) && !exportedText.includes('alice'), 'export leaks plaintext');
   step(`exported ${download.suggestedFilename()} (encrypted)`);
 
-  // 6. Move the vault to Homefolder with a pasted token, accepting the copy.
+  // 6. A pasted token that does not list this extension is refused, saying what to add.
   await page.click('#storage > summary');
   await page.click('[data-provider="homefolder"] details summary');
   await page.fill('#homefolder-manual-tenantOrigin', server.tenantOrigin);
   await page.fill('#homefolder-manual-token', TOKEN);
   await page.click('#homefolder-manual-submit');
+  assert.ok((await waitStatus(/Could not reach/)).includes(`chrome-extension://${extId}`));
+  // "Open Homefolder" there generates a token that lists this extension, and it works.
+  const [tokenPage] = await Promise.all([context.waitForEvent('page'), page.click('#homefolder-manual-open')]);
+  await tokenPage.waitForLoadState();
+  const request = new URL(tokenPage.url()).searchParams;
+  assert.deepEqual([request.get('origins'), request.has('redirect_uri')], [JSON.stringify([`chrome-extension://${extId}`]), false]);
+  const generated = (await tokenPage.textContent('body')).trim();
+  await tokenPage.close();
+  const probe = await page.evaluate(async ([origin, token]) => (await fetch(`${origin}/v1/operations/inspect_token`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' })).status, [server.tenantOrigin, generated]);
+  assert.equal(probe, 200, 'the generated token works from this extension');
+  // Then move the vault to Homefolder through its approval page, accepting the copy.
+  await page.fill('#homefolder-approve-baseOrigin', server.tenantOrigin);
+  await page.click('#homefolder-approve-submit');
   assert.match(await waitStatus(/Copied vault version/), /Connected.*Copied vault version 4/);
   await page.locator('#v-locked').waitFor({ state: 'visible' });
   assert.equal(await page.textContent('#storage-name'), 'Homefolder');
@@ -205,7 +230,8 @@ try {
   assert.ok(dialogs.some((d) => /Copy the vault \(version 4\) to Homefolder/.test(d)));
   assert.ok(server.log.some((l) => l.method === 'OPTIONS' && l.result === 'preflight_ok'), 'browser sent a CORS preflight that the server accepted');
   assert.match(await page.textContent('#locked-keys'), /Blue key/);
-  step('vault copied to Homefolder; CORS preflight answered');
+  assert.ok(server.log.some((l) => l.result === 'approved'), 'connected through the permission link');
+  step('approved on Homefolder through launchWebAuthFlow; vault copied there; CORS preflight answered');
 
   // 7. Unlock with the security key, then lock and unlock with the recovery code.
   await page.click('#unlock-key');
@@ -241,7 +267,7 @@ try {
   step('the codes window asked for the key each time; the settings page stayed unlocked');
 
   // 10. Fill function: fills on a bound domain, refuses elsewhere.
-  const site = await context.newPage();
+  site = await context.newPage();
   const html = '<form><input name="user"><input id="otp" name="otp" autocomplete="one-time-code"></form>';
   await site.route('https://login.example.com/', (r) => r.fulfill({ contentType: 'text/html', body: html }));
   await site.route('https://example.com.evil.test/', (r) => r.fulfill({ contentType: 'text/html', body: html }));
@@ -264,7 +290,7 @@ try {
     const text = new TextDecoder().decode(f.bytes);
     assert.ok(!text.includes(SECRET) && !text.includes('Example') && !text.includes('alice') && !text.includes('example.com'), `${name} leaks plaintext`);
   }
-  assert.ok(!server.log.some((l) => l.result === 'unauthorized'), 'every request carried the token');
+  assert.ok(!server.log.some((l) => l.result === 'unauthorized' && l.path !== '/favicon.ico'), 'every request carried the token');
   step(`server holds ${files.length} immutable encrypted version(s), no plaintext`);
 
   // 12. A code from the webcam in Homefolder, then back to browser storage, taking the newer version along.
@@ -305,7 +331,15 @@ try {
   step('code added from the webcam; moved back to browser storage with the newer version from Homefolder');
 
   // 12b. On a site with codes, the others are left out of memory until another touch.
+  // The page has no field for the code, only a focused one for something else.
+  const siteForm = async (body) => {
+    await site.goto('https://login.example.com/');
+    await site.evaluate((h) => (document.body.innerHTML = h), body);
+  };
+  const promo = '<input id="promo" name="promo-code" autofocus>';
   {
+    await siteForm(promo);
+    await site.focus('#promo');
     const before = await signCount();
     await page.goto(`chrome-extension://${extId}/codes.html?tab=7`);
     await page.locator('#matches .code').first().waitFor();
@@ -313,7 +347,9 @@ try {
     assert.match(await page.textContent('#matches'), /For login\.example\.com/);
     assert.equal(await page.locator('#matches button.primary', { hasText: 'Fill' }).count(), 1);
     await page.waitForFunction(() => document.activeElement?.textContent === 'Fill');
-    assert.equal(await status.isVisible(), false, 'no error shown');
+    assert.match(await status.textContent(), /nothing was filled/);
+    assert.equal(await site.inputValue('#promo'), '', 'the code is not typed into an unrelated field');
+    assert.equal(await page.evaluate(() => window.closeCalls), undefined);
     assert.equal(await page.textContent('#show-all'), 'Show other codes (1) · unlock again');
     assert.equal(await page.locator('#list .code').count(), 0);
     assert.equal(await signCount(), before + 1);
@@ -325,6 +361,74 @@ try {
   await page.goto(`chrome-extension://${extId}/vault.html`);
   await page.locator('#v-unlocked').waitFor({ state: 'visible' });
   step('on a site with codes, the codes window keeps only those; the others took another touch');
+
+  // 12c. Autofill: on by default, off per domain, and never when it is unclear which field to use.
+  const exampleCode = async () => (await totp(base32Decode(SECRET), {})).code;
+  const openCodes = () => page.goto(`chrome-extension://${extId}/codes.html?tab=7`);
+  const otp = '<input id="user" value="alice"><input id="otp" name="totp">';
+  await siteForm(promo + otp);
+  await site.focus('#promo');
+  await openCodes();
+  await page.waitForFunction(() => window.closeCalls === 1);
+  assert.equal(await site.inputValue('#otp'), await exampleCode());
+  assert.deepEqual([await site.inputValue('#promo'), await site.inputValue('#user')], ['', 'alice']);
+  assert.equal(await page.locator('.code').count(), 0, 'the code was never shown');
+  await siteForm(Array.from({ length: 6 }, () => '<input class="d" maxlength="1">').join(''));
+  await openCodes();
+  await page.waitForFunction(() => window.closeCalls === 1);
+  assert.equal((await site.locator('.d').evaluateAll((els) => els.map((e) => e.value))).join(''), await exampleCode());
+  for (const field of ['name="sms_code"', 'id="verifyCode"', 'class="input--passcode"', 'placeholder="Enter code"', 'autocomplete="one-time-code"']) {
+    await siteForm(`${promo}<input data-t ${field}>`);
+    await openCodes();
+    await page.waitForFunction(() => window.closeCalls === 1, undefined, { timeout: 5000 }).catch(() => assert.fail(`not recognized: ${field}`));
+    assert.equal(await site.inputValue('[data-t]'), await exampleCode(), field);
+  }
+  for (const field of ['name="zip_code"', 'id="couponCode"', 'type="search" name="code"', 'name="code" value="taken"', 'name="q"']) {
+    await siteForm(`<input data-t ${field}>`);
+    const before = await site.inputValue('[data-t]');
+    await openCodes();
+    await waitStatus(/nothing was filled/);
+    assert.equal(await site.inputValue('[data-t]'), before, `left alone: ${field}`);
+  }
+  await siteForm(`${otp}<input name="sms_code">`);
+  await openCodes();
+  await waitStatus(/nothing was filled/);
+  assert.equal(await site.inputValue('#otp'), '', 'two candidate fields: left to the person');
+
+  await page.goto(`chrome-extension://${extId}/vault.html`);
+  await page.locator('#v-unlocked').waitFor({ state: 'visible' });
+  const exampleRow = page.locator('#codes .code-row', { hasText: 'example.com' });
+  await exampleRow.getByRole('button', { name: 'Domains' }).click();
+  assert.equal(await page.locator('#domains-rows .domain-row').count(), 1);
+  assert.equal(await page.isChecked('#domains-rows [type=checkbox]'), true, 'on by default');
+  await page.uncheck('#domains-rows [type=checkbox]');
+  await page.click('#domains-more');
+  const extra = page.locator('#domains-rows .domain-row').nth(1).locator('input').first();
+  await extra.fill('nodots');
+  await page.click('#domains-save');
+  await page.locator('#domains-error').waitFor({ state: 'visible' });
+  assert.match(await page.textContent('#domains-error'), /at least two labels/);
+  await extra.fill('https://Example.org/login');
+  await page.click('#domains-save');
+  await waitStatus(/Domains saved/);
+  assert.equal(await page.locator('#domains-dialog').isVisible(), false);
+  assert.match(await exampleRow.textContent(), /example\.com \(autofill off\), example\.org/);
+
+  await siteForm(otp);
+  await openCodes();
+  await page.waitForFunction(() => document.activeElement?.textContent === 'Fill');
+  assert.equal(await status.isVisible(), false);
+  assert.equal(await site.inputValue('#otp'), '', 'autofill is off for example.com');
+  // The Fill button is rebuilt for each new code; Enter must keep working.
+  const oldCode = await page.textContent('#matches .code');
+  await page.waitForFunction((c) => document.querySelector('#matches .code').textContent !== c, oldCode, { timeout: 35_000 });
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Fill', 'focus survives a new code');
+  await page.click('#matches button.primary');
+  await page.waitForFunction(() => window.closeCalls === 1);
+  assert.equal(await site.inputValue('#otp'), await exampleCode());
+  await page.goto(`chrome-extension://${extId}/vault.html`);
+  await page.locator('#v-unlocked').waitFor({ state: 'visible' });
+  step('autofill fills and closes, skips unclear pages, and can be turned off per domain');
 
   // 13. SSH key backup: only the public key goes in; age and the private key get the code back out.
   const sshDir = mkdtempSync(join(tmpdir(), 'touchcode-e2e-ssh-'));
@@ -352,7 +456,7 @@ try {
       await page.fill('#unlock-code', sshCode);
       await page.click('#unlock-code-btn');
       await page.locator('#v-unlocked').waitFor({ state: 'visible' });
-      assert.match(await page.textContent('#v-meta'), /Unlocked with “e2e@test”/);
+      assert.equal(await usedKey(), 'e2e@test');
       step('SSH key backup added; age decrypted its code, which unlocked the vault');
     }
   } finally {
@@ -435,7 +539,7 @@ try {
   await page.locator('#v-locked').waitFor({ state: 'visible' });
   await page.click('#unlock-key');
   await page.locator('#v-unlocked').waitFor({ state: 'visible' });
-  assert.match(await page.textContent('#v-meta'), /Unlocked with “Spare key”/);
+  assert.equal(await usedKey(), 'Spare key');
   step('second key added with the first still connected, finishing after the wrong key answered');
 
   // A key that gives its PRF output while registering needs one touch only.
@@ -456,7 +560,7 @@ try {
   await page.locator('#v-locked').waitFor({ state: 'visible' });
   await page.click('#unlock-key');
   await page.locator('#v-unlocked').waitFor({ state: 'visible' });
-  assert.match(await page.textContent('#v-meta'), /Unlocked with “Third key”/);
+  assert.equal(await usedKey(), 'Third key');
   await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: thirdId });
   step('a key that gives its PRF output while registering is added with one touch, and unlocks');
 

@@ -16,6 +16,16 @@
     .provider { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
     .keys { margin: 0 0 10px; padding-left: 18px; }
     .panel { border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-top: 10px; }
+    label.check { display: flex; align-items: center; gap: 6px; margin: 8px 0; }
+    label.check input { width: auto; margin: 0; }
+    dialog { border: 1px solid var(--line); border-radius: 12px; padding: 16px; width: min(520px, 90vw); background: var(--bg); color: inherit; }
+    dialog::backdrop { background: rgb(0 0 0 / 40%); }
+    .domain-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .domain-row > input { flex: 1; min-width: 0; }
+    .domain-row label.check { margin: 0; white-space: nowrap; }
+    .vault-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+    .vault-head h2 { display: inline; margin: 0 4px 0 0; }
+    .vault-head .row { flex-shrink: 0; flex-wrap: nowrap; }
     .tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 10px; }
     .tabs button[aria-selected="true"] { border-color: var(--accent); color: var(--accent); }
     #cam-video { width: 100%; max-height: 360px; border-radius: 8px; background: #000; }
@@ -27,7 +37,10 @@
   <div id="status" class="status" hidden></div>
 
   <section class="card" id="vault">
-    <h2>Vault</h2>
+    <div class="vault-head">
+      <div><h2>Vault</h2> <span class="muted small" id="v-meta"></span></div>
+      <div class="row" id="vault-actions" hidden><button id="refresh">Sync</button><button id="lock">Lock</button><button id="toggle-codes">Show all</button></div>
+    </div>
 
     <div id="v-create" hidden>
       <p>No vault here yet. Enroll one or more security keys (a spare key kept somewhere safe is a good idea), save the recovery code, then create the vault.</p>
@@ -50,7 +63,6 @@
     </div>
 
     <div id="v-locked" hidden>
-      <p>Vault version <span id="locked-version"></span> is locked.</p>
       <p class="small muted" id="locked-keys"></p>
       <div class="row">
         <button id="unlock-key" class="primary">Unlock with security key</button>
@@ -67,14 +79,6 @@
     </div>
 
     <div id="v-unlocked" hidden>
-      <div class="row" style="justify-content: space-between">
-        <p class="muted small" id="v-meta"></p>
-        <div class="row"><button id="refresh">Sync</button><button id="lock">Lock</button></div>
-      </div>
-      <div class="row" style="justify-content: space-between">
-        <p class="small muted" id="codes-hint" style="margin:0">Codes are hidden. Click one to show it; click a shown code to copy it.</p>
-        <button id="toggle-codes">Show all codes</button>
-      </div>
       <div id="codes"></div>
 
       <div class="row" style="margin-top:14px">
@@ -113,6 +117,7 @@
           </div>
         </div>
         <label><span>Domains where this code may be filled (comma separated, required)</span><input id="add-domains" placeholder="github.com"></label>
+        <label class="check"><input type="checkbox" id="add-autofill" checked> Fill automatically on these domains after a touch</label>
         <div class="row"><button id="add" class="primary">Save code</button><button id="add-cancel">Cancel</button></div>
       </div>
 
@@ -122,7 +127,7 @@
         <div id="bulk-review" hidden>
           <p class="small" id="bulk-summary"></p>
           <table>
-            <thead><tr><th><input type="checkbox" id="bulk-all" checked aria-label="Select all"></th><th>Code</th><th>Domains where it may be filled (guessed; empty means copy only)</th></tr></thead>
+            <thead><tr><th><input type="checkbox" id="bulk-all" checked aria-label="Select all"></th><th>Code</th><th>Domains where it may be filled (guessed, so check them: codes are filled there automatically; empty means copy only)</th></tr></thead>
             <tbody id="bulk-rows"></tbody>
           </table>
           <div class="row" style="margin-top:8px"><button id="bulk-save" class="primary">Import selected codes</button></div>
@@ -131,9 +136,9 @@
       </div>
 
       <h2 style="margin-top:18px">Keys</h2>
-      <p class="small muted">Keys are registered so that Chrome, Edge and Firefox 150 or newer can all unlock with them. A key marked “this browser only” was registered by an older version or browser: press <strong>Use in other browsers</strong> next to it, here where it works, and touch it twice. Names are stored with the vault, so every browser shows them.</p>
+      <p class="small muted">Keys work in Chrome, Edge and Firefox 150 or newer. One marked ⚠ works in a single browser only. Names are stored with the vault, so every browser shows them.</p>
       <p class="small status warn" id="keys-access" hidden></p>
-      <table><thead><tr><th>Name</th><th>Type</th><th>Where</th><th>Added</th><th></th></tr></thead><tbody id="slots"></tbody></table>
+      <table><thead><tr><th>Name</th><th>Type</th><th>Added</th><th></th></tr></thead><tbody id="slots"></tbody></table>
       <div class="row" style="margin-top:10px">
         <input id="newkey-label" placeholder="Name for the new key, e.g. Backup YubiKey" maxlength="64" style="flex:1">
         <button id="add-key">Add security key</button>
@@ -187,6 +192,17 @@
     </div>
   </details>
 </main>
+  <dialog id="domains-dialog" aria-labelledby="domains-title">
+    <form id="domains-form">
+      <h2 id="domains-title"></h2>
+      <p class="small muted">This code may be filled only on these domains and their subdomains. With autofill on, it is filled as soon as you touch your key, and the window closes.</p>
+      <div id="domains-rows"></div>
+      <button type="button" id="domains-more">Add domain</button>
+      <p id="domains-error" class="status error" role="alert" hidden></p>
+      <div class="row" style="margin-top:14px"><button type="submit" id="domains-save" class="primary">Save</button><button type="button" id="domains-cancel">Cancel</button></div>
+    </form>
+  </dialog>
+
 <script type="module" src="vault.js"></script>
 </body>
 </html>

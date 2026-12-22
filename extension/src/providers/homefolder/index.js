@@ -81,13 +81,13 @@ export const homefolder = {
         const folder = validateFolder(values.folder.trim());
         const state = newState();
         const redirectUri = env.redirectUri();
-        const url = buildPermissionRequestUrl({ baseOrigin, name: env.clientName, folder, redirectUri, state });
+        const url = buildPermissionRequestUrl({ baseOrigin, name: env.clientName, folder, origin: env.origin, redirectUri, state });
         log.info('starting permission flow', { baseOrigin, folder, redirectUri });
         let redirected;
         try {
           redirected = await env.launchWebAuthFlow(url);
         } catch (err) {
-          throw new Error(`Homefolder approval did not complete (${err.message}). If Homefolder showed the token instead of returning it, use "Paste a token manually".`);
+          throw new Error(`Homefolder approval did not complete (${err.message}). If Homefolder showed the token instead of returning it, use "Generate token manually".`);
         }
         const result = parseRedirectResult(redirected, state);
         return { provider: 'homefolder', baseOrigin, tenantOrigin: result.tenantOrigin, folder, token: result.token, tokenName: result.name, expiresAt: result.expiresAt };
@@ -96,8 +96,18 @@ export const homefolder = {
     {
       id: 'manual',
       label: 'Save token',
-      collapsed: 'Paste a token manually',
-      help: `Create a token with an exact grant on the folder for ${REQUIRED_OPERATIONS.join(', ')}.`,
+      collapsed: 'Generate token manually',
+      help: [
+        `Press Open Homefolder. It asks for a token that can ${REQUIRED_OPERATIONS.join(', ')} in the vault folder below, for this extension's origin: ${globalThis.location?.origin}`,
+        'Choose how long the token lasts, and approve it. Leave the origin in place: without it, Homefolder does not answer this extension.',
+        'Copy the token and the tenant URL that Homefolder shows into the fields below, and press Save token.',
+      ],
+      // Without redirect_uri, Homefolder shows the token after approval.
+      open: {
+        label: 'Open Homefolder',
+        url: (values, env) =>
+          buildPermissionRequestUrl({ baseOrigin: values.tenantOrigin.trim() ? cleanOrigin(values.tenantOrigin) : DEFAULT_BASE, name: env.clientName, folder: validateFolder(values.folder.trim()), origin: env.origin }),
+      },
       fields: [
         { name: 'tenantOrigin', label: 'Tenant URL', placeholder: 'https://me.homefolder.ai' },
         { name: 'folder', label: 'Vault folder', value: DEFAULT_FOLDER },

@@ -33,7 +33,8 @@ export const dropbox = {
     id: 'oauth',                       // form element ids: `${provider.id}-${method.id}-${field.name}`
     label: 'Connect to Dropbox',       // button text
     collapsed: undefined,              // optional: summary text to hide the form in a <details>
-    help: 'Opens Dropbox to approve access to one app folder.',
+    help: 'Opens Dropbox to approve access to one app folder.', // or an array: numbered steps
+    open: undefined,                   // optional: { label, url(values, env) }, a button that opens a page in a new tab
     fields: [{ name: 'folder', label: 'Folder', value: '/touchcode', placeholder: '', secret: false }],
     async run(values, env) {           // values: { [field.name]: string }
       const redirected = await env.launchWebAuthFlow(buildAuthUrl(env.redirectUri(), values));
@@ -52,6 +53,7 @@ export const dropbox = {
 
 | Field | What |
 |---|---|
+| `origin` | This extension's origin, for providers that must list it before they answer its requests |
 | `clientName` | `Touchcode (Chrome)` or `Touchcode (Firefox)` |
 | `redirectUri()` | `identity.getRedirectURL()` |
 | `launchWebAuthFlow(url)` | `identity.launchWebAuthFlow({ url, interactive: true })`: resolves to the redirected URL |

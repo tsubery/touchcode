@@ -47,7 +47,7 @@ export function parseOtpauthUri(uri) {
   };
 }
 
-export function newEntry({ issuer, account, secret, algorithm = 'SHA1', digits = 6, period = 30, domains = [] }, now = new Date()) {
+export function newEntry({ issuer, account, secret, algorithm = 'SHA1', digits = 6, period = 30, domains = [], autofill = true }, now = new Date()) {
   assertString(issuer ?? '', 'issuer', { min: 0, max: 200 });
   assertString(account ?? '', 'account', { min: 0, max: 200 });
   assert((issuer ?? '').length + (account ?? '').length > 0, 'an entry needs an issuer or an account name');
@@ -63,6 +63,7 @@ export function newEntry({ issuer, account, secret, algorithm = 'SHA1', digits =
     digits,
     period,
     domains: normalizedDomains,
+    ...(autofill ? {} : { autofill_off: normalizedDomains }),
     created_at: ts,
     updated_at: ts,
   };
@@ -78,6 +79,7 @@ export function validateEntry(entry) {
   validateTotpParams(entry);
   normalizeSecret(entry.secret);
   assert(Array.isArray(entry.domains), 'entry.domains must be an array', { id: entry.id });
+  assert(entry.autofill_off === undefined || (Array.isArray(entry.autofill_off) && entry.autofill_off.every((d) => typeof d === 'string')), 'entry.autofill_off must be an array of domains', { id: entry.id });
 }
 
 export function displayName(entry) {

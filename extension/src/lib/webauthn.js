@@ -10,6 +10,7 @@ const log = createLogger('webauthn');
 const TIMEOUT_MS = 120_000;
 const FLAG_UP = 0x01;
 const FLAG_UV = 0x04;
+const FLAG_AT = 0x40;
 
 // Chrome (ExtensionCanAssertRpId in chrome_web_authentication_delegate.cc;
 // verified with Chromium 160) and Firefox 150+ (bug 1956484,
@@ -132,8 +133,17 @@ function prfBytes(first) {
   return output;
 }
 
+// The key's model, as a UUID shared by every key of that model, or null: only
+// registration reports it, and the browser or key may blank it. It is not
+// attested, so good for display only.
+function aaguidOf(authData) {
+  if (!(authData[32] & FLAG_AT) || authData.length < 53) return null;
+  const hex = [...authData.subarray(37, 53)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  return /^0+$/.test(hex) ? null : hex.replace(/^(.{8})(.{4})(.{4})(.{4})/, '$1-$2-$3-$4-');
+}
+
 // Registers a new credential with PRF enabled. Returns { credentialId, rpId,
-// label, prfSalt, prfOutput }. prfOutput is null for keys that cannot evaluate
+// label, aaguid, prfSalt, prfOutput }. prfOutput is null for keys that cannot evaluate
 // PRF while registering (it takes CTAP 2.2 hmac-secret-mc); those need one more
 // touch, through evaluatePrf with the same salt.
 // exclude ([{ rp_id, credential_id (b64url) }], e.g. slots) makes the browser
@@ -167,7 +177,9 @@ async function enrollFor(rpId, { label, excludeIds }) {
       },
       excludeCredentials: excludeIds.map((id) => ({ type: 'public-key', id: fromBase64Url(id) })),
       hints: ['security-key'],
-      attestation: 'none',
+      // Only for the AAGUID (aaguidOf): Chrome blanks it otherwise, and mentions
+      // this in its dialog. Current Firefox gives it anyway and would ask first.
+      attestation: isFirefox() ? 'none' : 'direct',
       timeout: TIMEOUT_MS,
       extensions: { prf: { eval: { first: prfSalt } } },
     },
@@ -185,7 +197,7 @@ async function enrollFor(rpId, { label, excludeIds }) {
   const first = authData ? ext.prf.results?.first : null;
   const prfOutput = first ? prfBytes(first) : null;
   log.info('security key enrolled', { credentialIdBytes: credentialId.length, prfAtCreation: !!prfOutput });
-  return { credentialId, rpId, label, prfSalt, prfOutput };
+  return { credentialId, rpId, label, aaguid: authData && aaguidOf(authData), prfSalt, prfOutput };
 }
 
 // Evaluates PRF for one of the given slots. The person picks which key to touch;

@@ -7,7 +7,9 @@ import { createLogger } from './lib/log.js';
 import * as store from './lib/store.js';
 import { loadContext } from './lib/context.js';
 import { $, el, show, setStatus, busy, renderCodeList } from './lib/ui.js';
-import { eligibleTabHostname, entryMatchesHostname, selectForSite } from './lib/domain.js';
+import { autofillDomain, eligibleTabHostname, entryMatchesHostname, selectForSite } from './lib/domain.js';
+import { base32Decode } from './lib/base32.js';
+import { totp } from './lib/totp.js';
 import { fillInTab } from './lib/fill.js';
 import { displayName } from './lib/otpauth.js';
 import { explainWebauthnError, localRpIds, requestKeyAccess } from './lib/webauthn.js';
@@ -52,6 +54,22 @@ function codesView(tab, hostname, askForOthers) {
     setStatus(status, result.reason === 'no_field' ? 'No code field found on the page. Click the field and try again, or copy the code.' : 'That page is not one of this code’s domains.', 'warn');
     return false;
   };
+  // Fills without showing the code, when exactly one code is for this site: with
+  // two accounts, only the person knows which. Returns whether it filled.
+  const autofill = async () => {
+    const domain = matches.length === 1 ? autofillDomain(matches[0], hostname) : null;
+    if (!domain) return false;
+    try {
+      const { code } = await totp(base32Decode(matches[0].secret), matches[0]);
+      const result = await fillInTab(tab.id, code, [domain], { auto: true });
+      if (result.filled) return true;
+      log.info('not filled automatically', { reason: result.reason });
+    } catch (err) {
+      log.warn('automatic fill failed', err?.message);
+    }
+    setStatus(status, 'No code field was recognized, so nothing was filled. Click the field on the page and press Fill, or copy the code.', 'warn');
+    return false;
+  };
   // Codes for other sites are not even rendered until asked for, so they are
   // not on screen (or in a screenshot) while filling this one.
   const render = () => {
@@ -85,15 +103,20 @@ function codesView(tab, hostname, askForOthers) {
   $('#show-all').addEventListener('click', (e) => (withheld ? askForOthers(e) : revealOthers()));
   $('#search').addEventListener('input', render);
 
-  return (payload) => {
-    show($('#touch'), false);
-    show($('#codes'));
+  return async (payload) => {
     keepOpen();
     const live = payload.entries.filter((e) => !e.deleted).sort((x, y) => displayName(x).localeCompare(displayName(y)));
     matches = hostname ? live.filter((e) => entryMatchesHostname(e, hostname)) : [];
     others = live.filter((e) => !matches.includes(e));
     const reopened = withheld > 0;
     withheld = payload.withheld ?? 0;
+    if (!reopened && (await autofill())) {
+      setStatus(status, 'Code filled.', 'ok');
+      window.close();
+      return;
+    }
+    show($('#touch'), false);
+    show($('#codes'));
     log.info('codes shown', { matches: matches.length, others: others.length, withheld, hostname });
     const count = others.length + withheld;
     if (!count && !matches.length) {
@@ -153,7 +176,7 @@ async function main() {
     try {
       const payload = await ctx.vault.openWithSecurityKey(loaded, rpIds, { select });
       opened = 'key';
-      showPayload(payload);
+      await showPayload(payload);
     } catch (err) {
       throw new Error(err instanceof DOMException ? explainWebauthnError(err) : err.message);
     }
@@ -186,7 +209,7 @@ async function main() {
       const payload = await ctx.vault.openWithRecoveryCode(loaded, $('#code').value, { select });
       $('#code').value = '';
       opened = 'code';
-      showPayload(payload);
+      await showPayload(payload);
     }),
   );
   if (!slots.length) return;

@@ -109,6 +109,12 @@ function fido2Base({ credentialId, rpId, label, prfSalt }) {
   return { type: 'fido2-prf', label: validateKeyName(label), rp_id: rpId, credential_id: toBase64Url(credentialId), prf_salt: toBase64Url(prfSalt) };
 }
 
+// In the payload rather than the slot: slots are not encrypted, and which key
+// model someone owns is nobody else's business.
+function rememberModel(payload, slot, key) {
+  if (key.aaguid) payload.key_models = { ...payload.key_models, [slot.id]: key.aaguid };
+}
+
 function forgetSecret(key) {
   key.prfOutput?.fill(0);
   key.prfOutput = null;
@@ -383,11 +389,12 @@ export class VaultService {
     const session = await store.getSession();
     assert(session, 'vault is locked');
     const slot = await this.#keySlot(session.vaultId, session.dekRaw, key);
-    const saved = await this.mutate(`add key ${slot.label}`, ({ header }) => {
+    const saved = await this.mutate(`add key ${slot.label}`, ({ header, payload }) => {
       const active = activeSlots(header);
       assert(!active.some((s) => s.credential_id === slot.credential_id), 'This security key is already enrolled for this vault.');
       assert(header.slots.length < MAX_SLOTS, `A vault holds at most ${MAX_SLOTS} keys, revoked ones included. Create a new vault to start over.`);
       header.slots.push(slot);
+      rememberModel(payload, slot, key);
     });
     forgetSecret(key);
     return saved;
@@ -463,6 +470,7 @@ export class VaultService {
     const now = new Date().toISOString();
     const header = { format: FORMAT, format_version: FORMAT_VERSION, vault_id: vaultId, version: 1, created_at: now, slots: [...keySlots, recoverySlot], revoked_slot_ids: [] };
     const payload = { vault_id: vaultId, version: 1, saved_at: now, saved_by: this.deviceLabel, entries: [] };
+    keys.forEach((key, i) => rememberModel(payload, keySlots[i], key));
     const envelope = await sealEnvelope({ header, dekRaw, payload });
     const filename = filenameForVersion(1);
     await this.backend.createFinal(filename, serializeEnvelope(envelope));

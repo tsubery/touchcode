@@ -27,6 +27,7 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; background: var(--bg); color: var(--fg); }
 h1 { font-size: 18px; margin: 0 0 12px; }
 h2 { font-size: 15px; margin: 0 0 10px; }
@@ -70,4 +71,5 @@ table { width: 100%; border-collapse: collapse; }
 td, th { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { font-size: 12px; color: var(--muted); font-weight: 500; }
 code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+.one-browser { margin-left: 4px; color: var(--warn); cursor: help; }
 .pill { margin-left: 4px; font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }

@@ -168,7 +168,7 @@ try {
   await type('#create-confirm', recoveryCode.split('-').pop());
   await click('#create-finish');
   await visible('#v-unlocked');
-  assert.match(await text('#v-meta'), /Unlocked with “Virtual key”/);
+  assert.equal(await js(() => [...document.querySelectorAll('#slots tr')].find((r) => /in use/.test(r.textContent))?.dataset.slotName), 'Virtual key');
   const slotRpIds = await wd('POST', `${S}/execute/async`, { script: "const done = arguments[0]; browser.storage.local.get('tc.cache').then((o) => done(o['tc.cache'].envelope.slots.filter((s) => s.type === 'fido2-prf').map((s) => s.rp_id)));", args: [] });
   assert.ok(slotRpIds.length === 1 && rpIds.includes(slotRpIds[0]));
   step(`vault created with the virtual key; its slot uses relying party ${slotRpIds[0]}`);
@@ -176,10 +176,10 @@ try {
   // Registering the key for every browser: Firefox 150+ already did; older Firefox refuses clearly.
   if (slotRpIds[0] === 'touchcode.invalid') {
     assert.equal(await js(() => document.querySelectorAll('#slots button.share').length), 0);
-    assert.equal(await text('#slots tr[data-slot-type="fido2-prf"] td:nth-child(3)'), 'any browser');
+    assert.equal(await js(() => document.querySelectorAll('#slots .one-browser').length), 0);
     step('key registered for every browser from the start; no "Use in other browsers" offered');
   } else {
-    assert.equal(await text('#slots tr[data-slot-type="fido2-prf"] td:nth-child(3)'), 'this browser only');
+    assert.match(await js(() => document.querySelector('#slots .one-browser').title), /^Works only in one Firefox install \(this one\)/);
     await click('#slots button.share');
     await waitStatus(/refused to use a security key here.*Firefox 150 or newer/);
     assert.equal(await js(() => document.querySelectorAll('#slots tr[data-slot-type="fido2-prf"]').length), 1, 'nothing added');
@@ -253,13 +253,13 @@ try {
   });
   await wd('DELETE', `${S}/webauthn/authenticator/${authenticatorId}`);
   await click('#add-key');
-  await waitStatus(/Spare key/);
+  await waitStatus(/Added key “Spare key”/);
   assert.match(await text('#slots'), /Spare key/);
   await click('#lock');
   await visible('#v-locked');
   await click('#unlock-key');
   await visible('#v-unlocked');
-  assert.match(await text('#v-meta'), /Unlocked with “Spare key”/);
+  assert.equal(await js(() => [...document.querySelectorAll('#slots tr')].find((r) => /in use/.test(r.textContent))?.dataset.slotName), 'Spare key');
   await wd('DELETE', `${S}/webauthn/authenticator/${spare}`);
   step('second key enrolled and unlocks on its own');
 

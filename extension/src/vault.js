@@ -35,6 +35,7 @@ async function withKey(fn) {
 // What a provider's connect methods and check() may use from this page.
 function providerEnv() {
   return {
+    origin: location.origin,
     clientName: `Touchcode (${browserLabel()})`,
     redirectUri: () => ext().identity.getRedirectURL(),
     launchWebAuthFlow: (url) => ext().identity.launchWebAuthFlow({ url, interactive: true }),
@@ -94,15 +95,21 @@ function renderProviderForms() {
       });
       const button = el('button', { id: `${provider.id}-${method.id}-submit`, class: method.collapsed ? null : 'primary' }, method.label);
       button.addEventListener('click', (e) => busy(e.currentTarget, status, () => connect(provider, method, inputs)));
-      const body = [method.help ? el('p', { class: 'small muted' }, method.help) : null, el('div', { class: 'grid2' }, labels), button];
+      const help = Array.isArray(method.help) ? el('ol', { class: 'small muted' }, method.help.map((step) => el('li', {}, step))) : method.help && el('p', { class: 'small muted' }, method.help);
+      const open = method.open && el('button', { id: `${provider.id}-${method.id}-open`, style: 'margin-bottom:10px', onclick: (e) => busy(e.currentTarget, status, () => ext().tabs.create({ url: method.open.url(formValues(inputs), providerEnv()) })) }, method.open.label);
+      const body = [help, open, el('div', { class: 'grid2' }, labels), button];
       card.append(method.collapsed ? el('details', {}, el('summary', {}, method.collapsed), ...body) : el('div', {}, ...body));
     }
     box.append(card);
   }
 }
 
+function formValues(inputs) {
+  return Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.value]));
+}
+
 async function connect(provider, method, inputs) {
-  const values = Object.fromEntries(Object.entries(inputs).map(([name, input]) => [name, input.value]));
+  const values = formValues(inputs);
   log.info('connecting provider', { provider: provider.id, method: method.id });
   const config = await method.run(values, providerEnv());
   for (const field of method.fields) if (field.secret) inputs[field.name].value = '';
@@ -170,7 +177,8 @@ function keyNames(slots) {
 
 async function renderVault() {
   stopCodes();
-  ['#v-create', '#v-locked', '#v-unlocked'].forEach((s) => show($(s), false));
+  ['#v-create', '#v-locked', '#v-unlocked', '#vault-actions'].forEach((s) => show($(s), false));
+  $('#v-meta').textContent = '';
 
   if (await store.getSession()) {
     try {
@@ -185,6 +193,7 @@ async function renderVault() {
   // Locked, possibly by the auto-lock: drop any secrets being added or reviewed.
   closeAdd();
   closeBulk();
+  $('#domains-dialog').close();
   setUnfinishedKey(null);
   allShown = false;
   try {
@@ -197,7 +206,7 @@ async function renderVault() {
     }
     throw err;
   }
-  $('#locked-version').textContent = String(loaded.envelope.version);
+  $('#v-meta').textContent = 'Locked';
   const usable = ctx.vault.usableKeySlots(loaded.envelope, localRpIds());
   show($('#unlock-key'), usable.length > 0);
   $('#locked-keys').textContent = usable.length ? `Keys enrolled in this browser: ${keyNames(usable)}.` : '';
@@ -224,25 +233,24 @@ const SLOT_TYPE_NAMES = { 'fido2-prf': 'Security key', 'recovery-code': 'Recover
 
 async function renderUnlocked({ envelope, payload, session }) {
   show($('#v-unlocked'));
-  const usedSlot = envelope.slots.find((s) => s.id === session.slotId);
   const entries = payload.entries.filter((e) => !e.deleted).sort((a, b) => displayName(a).localeCompare(displayName(b)));
   const saved = new Date(payload.saved_at ?? envelope.created_at);
-  $('#v-meta').textContent = `Version ${envelope.version}, saved on ${saved.toLocaleDateString(undefined, { dateStyle: 'medium' })} at ${saved.toLocaleTimeString(undefined, { timeStyle: 'short' })} by ${payload.saved_by ?? 'unknown'}. ${entries.length} ${entries.length === 1 ? 'code' : 'codes'}.${usedSlot ? ` Unlocked with “${usedSlot.label}”.` : ''}`;
+  $('#v-meta').textContent = `Version ${envelope.version}, saved ${saved.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })} by ${payload.saved_by ?? 'unknown'}. ${entries.length} ${entries.length === 1 ? 'code' : 'codes'}.`;
+  show($('#vault-actions'));
   // Hidden until asked for, so the page can be open (or shared on screen) without showing codes.
   stopCodes = renderCodeList($('#codes'), entries, {
     concealed: true,
     emptyText: 'No codes yet. Use Add code or Bulk import.',
     actions: (entry) => [
-      el('span', { class: 'pill', title: 'Domains where this code may be filled' }, entry.domains.join(', ') || 'no domains'),
-      el('button', { onclick: () => busy(null, status, () => editDomains(entry)) }, 'Domains'),
+      el('span', { class: 'pill', title: 'Domains where this code may be filled' }, entry.domains.map((d) => (entry.autofill_off?.includes(d) ? `${d} (autofill off)` : d)).join(', ') || 'no domains'),
+      el('button', { onclick: () => editDomains(entry) }, 'Domains'),
       el('button', { class: 'danger', onclick: () => busy(null, status, () => deleteEntry(entry)) }, 'Delete'),
     ],
   });
 
   // "Show all" lasts until the vault locks, across redraws after edits.
-  $('#toggle-codes').textContent = allShown ? 'Hide all codes' : 'Show all codes';
+  $('#toggle-codes').textContent = allShown ? 'Hide all' : 'Show all';
   if (allShown) stopCodes.revealAll(true);
-  show($('#codes-hint'), entries.length > 0);
   show($('#toggle-codes'), entries.length > 0);
 
   const shared = await hasKeyAccess();
@@ -251,19 +259,13 @@ async function renderUnlocked({ envelope, payload, session }) {
   const tbody = $('#slots');
   tbody.replaceChildren();
   const revoked = new Set(envelope.revoked_slot_ids);
-  const where = async (slot) => {
-    if (slot.type === 'fido2-prf') return keyScope(slot);
-    if (slot.type === 'ssh-age') return el('code', {}, await fingerprintOf(slot));
-    return 'anywhere';
-  };
   const rows = await Promise.all(
     envelope.slots.map(async (slot) => {
       const isRevoked = revoked.has(slot.id);
       const manageable = !isRevoked && slot.type !== 'recovery-code';
-      return el('tr', { dataset: { slotId: slot.id, slotType: slot.type } },
-        el('td', {}, slot.label, slot.id === session.slotId ? el('span', { class: 'pill' }, 'in use') : null, isRevoked ? el('span', { class: 'pill' }, 'revoked') : null),
-        el('td', {}, SLOT_TYPE_NAMES[slot.type]),
-        el('td', { class: 'small' }, await where(slot)),
+      return el('tr', { dataset: { slotId: slot.id, slotType: slot.type, slotName: slot.label } },
+        el('td', {}, slot.label, isRevoked ? null : oneBrowserWarning(slot), slot.id === session.slotId ? el('span', { class: 'pill' }, 'in use') : null, isRevoked ? el('span', { class: 'pill' }, 'revoked') : null),
+        el('td', {}, SLOT_TYPE_NAMES[slot.type], slot.type === 'ssh-age' ? el('div', { class: 'small' }, el('code', {}, await fingerprintOf(slot))) : keyModel(payload, slot)),
         el('td', { class: 'small muted' }, slot.created_at.slice(0, 10)),
         el('td', {},
           manageable && canShare(slot, envelope) ? el('button', { class: 'share', title: 'Register this key so other browsers can unlock with it too', onclick: (e) => keyAction(e, () => shareKey(slot)) }, 'Use in other browsers') : null,
@@ -276,18 +278,44 @@ async function renderUnlocked({ envelope, payload, session }) {
   tbody.replaceChildren(...rows);
 }
 
-async function editDomains(entry) {
-  await store.touchSession(); // the vault must still be open when the dialog closes
-  const input = prompt(`Domains for ${displayName(entry)} (comma separated):`, entry.domains.join(', '));
-  if (input === null) return;
-  const domains = [...new Set(input.split(',').map((d) => d.trim()).filter(Boolean).map(normalizeDomain))];
-  assert(domains.length > 0, 'At least one domain is required.');
-  await ctx.vault.mutate(`edit domains of ${entry.id}`, ({ payload }) => {
-    const target = payload.entries.find((e) => e.id === entry.id);
+let editedEntry = null;
+
+function addDomainRow(domain, autofill) {
+  const row = el('div', { class: 'domain-row' },
+    el('input', { value: domain, placeholder: 'example.com', 'aria-label': 'Domain', autocomplete: 'off', spellcheck: 'false' }),
+    el('label', { class: 'check small' }, el('input', { type: 'checkbox' }), 'Autofill'),
+    el('button', { type: 'button', onclick: () => row.remove() }, 'Remove'),
+  );
+  row.querySelector('[type=checkbox]').checked = autofill;
+  $('#domains-rows').append(row);
+  return row;
+}
+
+function editDomains(entry) {
+  editedEntry = entry;
+  $('#domains-title').textContent = `Domains for ${displayName(entry)}`;
+  $('#domains-rows').replaceChildren();
+  show($('#domains-error'), false);
+  for (const d of entry.domains.length ? entry.domains : ['']) addDomainRow(d, !entry.autofill_off?.includes(d));
+  $('#domains-dialog').showModal();
+}
+
+async function saveDomains() {
+  const autofill = new Map(); // domain -> whether to fill without a click
+  for (const row of $('#domains-rows').children) {
+    const [domain, check] = row.querySelectorAll('input');
+    if (domain.value.trim()) autofill.set(normalizeDomain(domain.value), check.checked);
+  }
+  assert(autofill.size > 0, 'At least one domain is required.');
+  const { id } = editedEntry;
+  await ctx.vault.mutate(`edit domains of ${id}`, ({ payload }) => {
+    const target = payload.entries.find((e) => e.id === id);
     assert(target, 'That code was deleted on another device.');
-    target.domains = domains;
+    target.domains = [...autofill.keys()];
+    target.autofill_off = target.domains.filter((d) => !autofill.get(d));
     target.updated_at = new Date().toISOString();
   });
+  $('#domains-dialog').close();
   setStatus(status, 'Domains saved.', 'ok');
   await renderVault();
 }
@@ -301,10 +329,18 @@ async function deleteEntry(entry) {
   await renderVault();
 }
 
-function keyScope(slot) {
-  if (slot.rp_id === SHARED_RP_ID) return 'any browser';
-  if (slot.rp_id === ownRpId()) return 'this browser only';
-  return el('span', { title: slot.rp_id }, 'another browser only');
+function keyModel(payload, slot) {
+  const aaguid = payload.key_models?.[slot.id];
+  return aaguid ? el('div', { class: 'small muted', title: 'AAGUID: the key’s model. Every key of the same model has the same one.' }, el('code', {}, aaguid)) : null;
+}
+
+// A warning icon for a key that only one browser can use, or null.
+function oneBrowserWarning(slot) {
+  if (slot.type !== 'fido2-prf' || slot.rp_id === SHARED_RP_ID) return null;
+  const here = slot.rp_id === ownRpId();
+  const browser = /^[a-p]{32}$/.test(slot.rp_id) ? 'Chrome or Edge' : 'one Firefox install';
+  const text = `Works only in ${browser}${here ? ' (this one)' : ''}: it was registered by an older browser or without site access to ${SHARED_RP_ID}. ${here ? 'Press “Use in other browsers” to use it elsewhere too.' : 'To use it here, open the vault there and press “Use in other browsers”.'}`;
+  return el('span', { class: 'one-browser', role: 'img', tabindex: '0', title: text, 'aria-label': text }, '⚠');
 }
 
 // A key enrolled for this browser's own ID, with no shared copy of the same name yet.
@@ -322,7 +358,7 @@ async function shareKey(slot) {
   const shared = activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID);
   setStatus(status, `Touch “${slot.label}” to register it for other browsers. Most keys need a second touch to add it to the vault.`, 'info');
   const key = await withKey(() => enrollSecurityKey({ label: slot.label, exclude: shared, rpIds: [SHARED_RP_ID] }));
-  setUnfinishedKey({ key, done: `“${slot.label}” now works in Chrome, Edge and Firefox 150 or newer, wherever this vault is opened. Its “this browser only” entry still works; revoke it if you like.` });
+  setUnfinishedKey({ key, done: `“${slot.label}” now works in Chrome, Edge and Firefox 150 or newer, wherever this vault is opened. Its older entry, marked ⚠, still works; revoke it if you like.` });
   await finishKey();
 }
 
@@ -366,6 +402,7 @@ function openAdd() {
 function closeAdd() {
   stopCamera();
   for (const id of ADD_FIELDS) $(id).value = '';
+  $('#add-autofill').checked = true;
   lastGuess = '';
   togglePanel('#add-panel', false);
 }
@@ -424,7 +461,7 @@ async function addCode() {
   }
   const domains = $('#add-domains').value.split(',').map((d) => d.trim()).filter(Boolean);
   assert(domains.length > 0, 'Enter at least one domain, e.g. github.com. Codes are only filled on these domains.');
-  const entry = newEntry({ ...fields, domains });
+  const entry = newEntry({ ...fields, domains, autofill: $('#add-autofill').checked });
   log.info('adding entry', { id: entry.id, issuer: entry.issuer, domains: entry.domains, algorithm: entry.algorithm, digits: entry.digits, period: entry.period });
   await ctx.vault.mutate(`add ${entry.id}`, ({ payload }) => {
     payload.entries.push(entry);
@@ -586,7 +623,7 @@ async function finishKey() {
     if (unfinishedKey?.key !== key) throw err; // discarded, or locked, meanwhile
     $('#key-unfinished-name').textContent = `“${key.label}”`;
     show($('#key-unfinished'));
-    if (err instanceof DOMException) throw new Error(`“${key.label}” is registered, but it did not answer the second request. If you have other security keys plugged in, unplug them and press Finish adding.`);
+    if (err instanceof DOMException) throw new Error(`“${key.label}” is registered, but it did not answer the second request. If you have other security keys plugged in, unplug them and press Finish adding. If it never blinks on its own, this browser can't unlock with it; some fingerprint keys work only in Firefox.`);
     throw err;
   }
   setUnfinishedKey(null);
@@ -831,8 +868,15 @@ async function main() {
   on('#add', addCode);
   $('#toggle-codes').addEventListener('click', () => {
     allShown = !allShown;
-    $('#toggle-codes').textContent = allShown ? 'Hide all codes' : 'Show all codes';
+    $('#toggle-codes').textContent = allShown ? 'Hide all' : 'Show all';
     stopCodes.revealAll?.(allShown);
+  });
+  $('#domains-more').addEventListener('click', () => addDomainRow('', true).querySelector('input').focus());
+  $('#domains-cancel').addEventListener('click', () => $('#domains-dialog').close());
+  $('#domains-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    show($('#domains-error'), false);
+    busy($('#domains-save'), $('#domains-error'), saveDomains);
   });
   onKey('#add-key', addKey);
   onKey('#key-finish', finishKey);

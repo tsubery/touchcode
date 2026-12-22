@@ -51,6 +51,14 @@ export function entryMatchesHostname(entry, hostname) {
   return Array.isArray(entry.domains) && entry.domains.some((d) => hostnameMatches(hostname, d));
 }
 
+// The bound domain through which this entry may be filled on hostname without a
+// click, or null. The most specific domain decides, so login.example.com can
+// differ from example.com. entry.autofill_off lists the domains with it off.
+export function autofillDomain(entry, hostname) {
+  const [domain] = entry.domains.filter((d) => hostnameMatches(hostname, d)).sort((a, b) => b.length - a.length);
+  return domain && !entry.autofill_off?.includes(domain) ? domain : null;
+}
+
 // A select for openEnvelope: the live entries for hostname, or every entry
 // when none matches, so a site without a code still needs only one touch to
 // list the rest.

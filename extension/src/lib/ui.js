@@ -114,7 +114,11 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
   });
 
   const setActions = (r, code) => {
-    if (actions) r.extra.replaceChildren(...[actions(r.entry, code)].flat().filter(Boolean));
+    if (!actions) return;
+    // They are rebuilt for every new code, which would drop the keyboard focus.
+    const focused = [...r.extra.children].indexOf(document.activeElement);
+    r.extra.replaceChildren(...[actions(r.entry, code)].flat().filter(Boolean));
+    if (focused >= 0) r.extra.children[focused]?.focus();
   };
   const hide = (r) => {
     r.painted = 'hidden';

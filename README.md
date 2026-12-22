@@ -10,7 +10,7 @@
     <td valign="top"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/codes-window-all-dark.png"><img src="docs/screenshots/codes-window-all.png" width="380" alt="The same window after a second touch, with every code listed"></picture></td>
   </tr>
   <tr>
-    <td><em>Click the toolbar button and touch your key: only this site's code is decrypted and kept. Press <strong>Fill</strong>.</em></td>
+    <td><em>Click the toolbar button and touch your key: only this site's code is kept. By default it is filled in for you and the window closes; here autofill is off, so you press <strong>Fill</strong>.</em></td>
     <td><em>The rest are one more touch away, and the window forgets them all within two minutes.</em></td>
   </tr>
 </table>
@@ -19,6 +19,7 @@
 
 - **A touch for every code.** Getting a code never relies on an unlocked session. Each time, your key decrypts the vault (WebAuthn PRF, CTAP2 `hmac-secret`) into one small window, which closes after a fill, a copy or two minutes.
 - **Only this site's code.** On a site that has a code, the others are dropped from memory right after decrypting. See [what that protects against, and what it doesn't](#malware-what-the-touch-limits).
+- **Touch and done.** On a site with one code, the touch fills it in and closes the window, without showing the code. You can turn this off for any domain.
 - **Phishing-resistant fill.** Each code is bound to its domains and is filled only there. The fill script re-checks the page's hostname before typing, so a lookalike site gets nothing.
 - **No server to trust.** The vault lives in your browser. Cloud sync is optional, and the provider only ever stores ciphertext. Homefolder is the first provider, and adding others is straightforward ([`docs/STORAGE-PROVIDERS.md`](docs/STORAGE-PROVIDERS.md)).
 - **Hard to lock yourself out.** Enroll several keys, such as an everyday key and a spare, and name each one. A recovery code opens the vault if every key is lost, and so can an **SSH key backup**: a code encrypted to your SSH public key with [age](https://age-encryption.org).
@@ -102,20 +103,22 @@ Get the packed extension from the repository's Releases page, or build it yourse
    - **otpauth:// link:** paste it.
    - **Secret:** type the base32 secret.
 
-   Then check the domains where the code may be filled. They are guessed from the issuer as *name*.com.
-4. **Use it.** Click the toolbar button and touch any enrolled key. Only the codes for the current site are shown: press **Fill**, or click the code to copy it. Codes for other sites are dropped from memory right after decrypting: **Show other codes** takes another touch (or the recovery code again). On a site with no code, every code is kept but none is rendered until you press **Show all codes**. The window closes after a fill or copy, or after two minutes, and the next code takes another touch.
+   Then check the domains where the code may be filled. They are guessed from the issuer as *name*.com. Untick **Fill automatically** if you'd rather press **Fill** yourself; **Domains** next to a code changes this later, for each domain. The setting is stored inside the encrypted vault.
+4. **Use it.** Click the toolbar button and touch any enrolled key. If the site has one code and autofill is on, the code is filled in and the window closes. Autofill only uses an empty field that clearly asks for a one-time code. If it finds none, or several, or the site has more than one code, nothing is filled and the window shows the site's codes: press **Fill** (click the field on the page first if Touchcode doesn't recognize it), or click the code to copy it. Codes for other sites are dropped from memory right after decrypting: **Show other codes** takes another touch (or the recovery code again). On a site with no code, every code is kept but none is rendered until you press **Show all codes**. The window closes after a fill or copy, or after two minutes, and the next code takes another touch.
 
 ### Cloud sync and backup (optional)
 
-At the bottom of the vault page, open **Cloud sync and backup** and choose **Connect to Homefolder**. The extension opens Homefolder's approval page with a public token link asking for `list`, `read` and `create` on `secrets/totp`. The link carries `name`, `authorization_details` ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)), `redirect_uri` and `state`. After you approve, the token comes back through `identity.launchWebAuthFlow`. If Homefolder shows the token instead, use **Paste a token manually**.
+At the bottom of the vault page, open **Cloud sync and backup** and choose **Connect to Homefolder**. The extension opens Homefolder's approval page with a public token link asking for `list`, `read` and `create` on `secrets/totp`. The link carries `name`, `authorization_details` ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)), `origins`, `redirect_uri` and `state`. `origins` lists this extension, because Homefolder requires that before it sends the token back or answers the extension's requests. It isn't a protection: a stolen token still works outside a browser. After you approve, the token comes back through `identity.launchWebAuthFlow`. If Homefolder shows the token instead, copy it into **Generate token manually**. That section also opens the same request in a normal tab, for browsers where the approval window doesn't work.
 
 After connecting, the extension offers to copy your vault there. **Stop using Homefolder** offers to copy the newest version back into the browser.
 
 **Adding a spare key later:** unlock the vault, name the key under **Keys** and press **Add security key**. Most keys need two touches. If your other key blinks at the second touch, unplug it: the browser gives up when a different key answers. The new key stays registered, so just press **Finish adding** and touch it.
 
+**Key models:** the Keys table shows each key's AAGUID, an ID shared by all keys of the same model. Look it up in the [FIDO metadata](https://fidoalliance.org/metadata/). It is recorded when a key is added, so keys added by older versions don't have one, and Firefox before 150 may not give it. To get it, Touchcode asks Chrome and Edge for the key's make and model, and their dialog says so. It is stored in the encrypted part of the vault.
+
 **On another browser:** connect the same provider (or import an exported file), then unlock with your key. Keys are registered under a shared name, `touchcode.invalid`, that Chrome, Edge and Firefox 150 or newer all accept, so one enrollment works in all of them.
 
-A key shown as **this browser only** in the Keys table was enrolled by an earlier version or by Firefox before 150, under that browser's own ID. Open the vault in a browser where that key works and press **Use in other browsers** next to it. Touch the key twice and it then works everywhere else too. The browser-only entry stays, since Touchcode can't tell for sure that you touched the same key; revoke it if you like.
+A key marked ⚠ in the Keys table works in one browser only: it was enrolled by an earlier version or by Firefox before 150, under that browser's own ID. Open the vault in a browser where that key works and press **Use in other browsers** next to it. Touch the key twice and it then works everywhere else too. The ⚠ entry stays, since Touchcode can't tell for sure that you touched the same key; revoke it if you like.
 
 Otherwise, a browser that can't use any of the vault's keys (Firefox before 150, or Chrome with Touchcode's site access withheld) needs the recovery code or an SSH key backup once, then **Add security key**.
 
@@ -170,6 +173,7 @@ What this does not cover:
 - **Copied codes stay on the clipboard.** Extensions can't reliably clear it after the codes window closes, so prefer Fill.
 - **One key name for every browser.** Keys are enrolled for `touchcode.invalid` (see VAULT-FORMAT). That needs host permission for that one reserved name: Chrome lists it at install as access to touchcode.invalid, and Firefox may ask the first time a key is used. Any other extension with access to that name, or to all sites, could also ask your key for a vault's PRF output, though still only with your fingerprint and the vault's key IDs and salts.
 - **Firefox: use version 150 or newer.** Older Firefox (tested: 147) only lets an extension use its own per-install address, so keys enrolled there work only in that install. A temporary add-on (about:debugging) gets a new address each time Firefox starts, so its keys stop working after a restart, and you need the recovery code. Both end-to-end tests pass, in Chromium and in Firefox 147 and 162 (`tests/e2e/firefox.mjs`). On 162, keys are enrolled for `touchcode.invalid`. The Firefox build passes `web-ext lint` with 0 errors. Its two warnings concern `data_collection_permissions`, which Firefox versions older than 140 ignore.
+- **Some fingerprint keys don't unlock in Chrome on Linux.** Seen with the Feitian BioPass FIDO2: it registers, but Chrome says it isn't registered when unlocking, because of [how Chrome words the request](todo/chrome-feitian-biopass.md). It works in Firefox. In Chrome, use another key, the recovery code or an SSH key backup.
 - **The webcam** needs the browser's camera permission for the extension. Chrome and Firefox ask the first time.
 
 ## Logging

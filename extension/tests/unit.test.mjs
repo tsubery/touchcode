@@ -11,7 +11,7 @@ import { setLogLevel } from '../src/lib/log.js';
 import { hotp, totp } from '../src/lib/totp.js';
 import { base32Decode, base32Encode } from '../src/lib/base32.js';
 import { parseOtpauthUri, newEntry } from '../src/lib/otpauth.js';
-import { normalizeDomain, hostnameMatches, eligibleTabHostname, suggestDomain, selectForSite } from '../src/lib/domain.js';
+import { normalizeDomain, hostnameMatches, eligibleTabHostname, suggestDomain, selectForSite, autofillDomain } from '../src/lib/domain.js';
 import { fromBase64Url, toBase64Url, utf8 } from '../src/lib/bytes.js';
 import * as fmt from '../src/lib/vault-format.js';
 import { HomefolderClient, buildPermissionRequestUrl, parseRedirectResult, encodeFolderPath, validateOrigin } from '../src/providers/homefolder/client.js';
@@ -132,9 +132,9 @@ test('filenames', () => {
 // ---------------------------------------------------------------- homefolder client
 
 test('permission link uses RFC 9396 authorization_details, and redirect parsing', () => {
-  const url = new URL(buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'Touchcode (Chrome)', folder: 'secrets/totp', redirectUri: 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/', state: 'x'.repeat(20) }));
+  const url = new URL(buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'Touchcode (Chrome)', folder: 'secrets/totp', origin: 'chrome-extension://abcdefghijklmnopabcdefghijklmnop', redirectUri: 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/', state: 'x'.repeat(20) }));
   assert.equal(url.pathname, '/dashboard/permissions/request');
-  assert.deepEqual([...url.searchParams.keys()].sort(), ['authorization_details', 'name', 'redirect_uri', 'state']);
+  assert.deepEqual([...url.searchParams.keys()].sort(), ['authorization_details', 'name', 'origins', 'redirect_uri', 'state']);
   assert.equal(url.searchParams.get('name'), 'Touchcode (Chrome)');
   assert.deepEqual(JSON.parse(url.searchParams.get('authorization_details')), [{ type: 'homefolder_folder', folder: 'secrets/totp', actions: ['list', 'read', 'create'] }]);
   assert.equal(url.searchParams.get('redirect_uri'), 'https://abcdefghijklmnopabcdefghijklmnop.chromiumapp.org/');
@@ -143,6 +143,8 @@ test('permission link uses RFC 9396 authorization_details, and redirect parsing'
   // A plain link (no extension hand-off) carries only name and authorization_details.
   const plain = new URL(buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'X', folder: 'a/b' }));
   assert.deepEqual([...plain.searchParams.keys()].sort(), ['authorization_details', 'name']);
+  assert.deepEqual(JSON.parse(url.searchParams.get('origins')), ['chrome-extension://abcdefghijklmnopabcdefghijklmnop']);
+  assert.throws(() => buildPermissionRequestUrl({ baseOrigin: 'https://homefolder.ai', name: 'X', folder: 'a/b', redirectUri: 'https://x.chromiumapp.org/', state: 'x'.repeat(20) }), /origins/);
 
   const ok = parseRedirectResult(`https://id.chromiumapp.org/#token=secret-token-123&tenant_origin=${encodeURIComponent('https://me.homefolder.ai')}&state=${'x'.repeat(20)}&expires_at=`, 'x'.repeat(20));
   assert.equal(ok.tenantOrigin, 'https://me.homefolder.ai');
@@ -184,7 +186,7 @@ function fakeKeys() {
 function setup({ ext = fakeExt() } = {}) {
   setExtForTests(ext);
   const server = new FakeHomefolder();
-  server.addToken('tok-good-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create'] });
+  server.addToken('tok-good-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create'], origins: [EXT_ORIGIN] });
   const fetchImpl = server.fetchAs(EXT_ORIGIN);
   const client = new HomefolderClient({ tenantOrigin: server.tenantOrigin, token: 'tok-good-123', fetchImpl });
   const config = { provider: 'homefolder', tenantOrigin: server.tenantOrigin, folder: 'secrets/totp', token: 'tok-good-123' };
@@ -304,12 +306,37 @@ async function fakeRemoveLocal(key) {
   await ext().storage.local.remove(key);
 }
 
+test('connecting to Homefolder in Chrome and Firefox gives a token the extension can use', async () => {
+  for (const [origin, redirectUri] of [
+    [EXT_ORIGIN, `https://${RP_ID}.chromiumapp.org/`],
+    ['moz-extension://5b0f8e0c-0d1c-4a52-9d2e-3f4a5b6c7d8e', `https://${'a1'.repeat(20)}.extensions.allizom.org/`],
+  ]) {
+    const server = new FakeHomefolder();
+    const env = {
+      origin,
+      clientName: 'Touchcode (test)',
+      redirectUri: () => redirectUri,
+      fetchImpl: server.fetchAs(origin),
+      launchWebAuthFlow: async (url) => {
+        const { pathname, search } = new URL(url);
+        const res = await server.handle('GET', pathname + search, {}, new Uint8Array());
+        assert.equal(res.status, 302, res.body);
+        return res.headers.location;
+      },
+    };
+    const approve = homefolder.connectMethods.find((m) => m.id === 'approve');
+    const config = await approve.run({ baseOrigin: 'https://homefolder.ai', folder: 'secrets/totp' }, env);
+    assert.equal((await homefolder.check(config, env)).level, 'ok');
+    await assert.rejects(homefolder.check(config, { ...env, fetchImpl: server.fetchAs('chrome-extension://pppppppppppppppppppppppppppppppp') }));
+  }
+});
+
 test('homefolder check reports permissions', async () => {
   const { server, config, fetchImpl } = setup();
   assert.equal((await homefolder.check(config, { fetchImpl })).level, 'ok');
-  server.addToken('tok-broad-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create', 'modify'] });
+  server.addToken('tok-broad-123', { folder: 'secrets/totp', operations: ['list', 'read', 'create', 'modify'], origins: [EXT_ORIGIN] });
   assert.match((await homefolder.check({ ...config, token: 'tok-broad-123' }, { fetchImpl })).message, /more permissions than needed \(modify\)/);
-  server.addToken('tok-narrow-123', { folder: 'secrets/totp', operations: ['list', 'read'] });
+  server.addToken('tok-narrow-123', { folder: 'secrets/totp', operations: ['list', 'read'], origins: [EXT_ORIGIN] });
   await assert.rejects(homefolder.check({ ...config, token: 'tok-narrow-123' }, { fetchImpl }), /missing permissions on secrets\/totp: create/);
 });
 
@@ -734,6 +761,24 @@ test('codes take a touch every time: opening for codes never unlocks the setting
   assert.equal(store.DEFAULT_SETTINGS.autoLockMinutes, 15);
 });
 
+test('autofill is on unless turned off for the domain, and the setting stays inside the encrypted vault', async () => {
+  const both = entry('GitHub');
+  assert.equal(both.autofill_off, undefined, 'entries without the setting, such as older ones, autofill');
+  assert.equal(autofillDomain(both, 'login.github.com'), 'github.com');
+  assert.equal(autofillDomain(both, 'evilgithub.com'), null);
+  assert.equal(autofillDomain(newEntry({ issuer: 'X', secret: SECRET2, domains: ['https://X.example/'], autofill: false }), 'x.example'), null);
+  const mixed = { ...both, domains: ['github.com', 'admin.github.com', 'github.dev'], autofill_off: ['admin.github.com', 'github.dev'] };
+  assert.deepEqual(['github.com', 'gist.github.com', 'admin.github.com', 'a.admin.github.com', 'github.dev'].map((h) => autofillDomain(mixed, h)), ['github.com', 'github.com', null, null, null], 'the most specific domain decides');
+
+  const { vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(mixed));
+  const { envelope, payload } = await vault.current();
+  assert.deepEqual(payload.entries[0].autofill_off, mixed.autofill_off);
+  assert.doesNotMatch(JSON.stringify(envelope), /autofill|github/i);
+  await assert.rejects(vault.mutate('bad', ({ payload: p }) => (p.entries[0].autofill_off = 'github.com')), /autofill_off/);
+});
+
 test('opening on a site keeps only its codes; the rest are dropped and counted', async () => {
   const { vault, enroll } = setup();
   const recovery = fmt.newRecoveryCode();
@@ -754,6 +799,16 @@ test('opening on a site keeps only its codes; the rest are dropped and counted',
   const unknown = await vault.openWithSecurityKey(loaded, RP_ID, { select: selectForSite('nowhere.example') });
   assert.deepEqual([unknown.entries.length, unknown.withheld], [3, 0], 'a site without codes keeps them all, for one touch');
   assert.equal((await vault.openWithSecurityKey(loaded, RP_ID)).withheld, undefined);
+});
+
+test('key models are kept inside the encrypted vault', async () => {
+  const { vault, enroll } = setup();
+  const [a, b] = ['77010bd7-212a-4fc9-b236-d2ca5e9d4084', '6002f033-3c07-ce3e-d0f7-0ffe5ed42543'];
+  await vault.createVault({ keys: [{ ...enroll('First'), aaguid: a }, { ...enroll('Unknown'), aaguid: null }], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.addSecurityKeySlot({ ...enroll('Second'), aaguid: b });
+  const { envelope, payload } = await vault.current();
+  assert.deepEqual(envelope.slots.filter((s) => s.type === 'fido2-prf').map((s) => [s.label, payload.key_models[s.id]]), [['First', a], ['Unknown', undefined], ['Second', b]]);
+  assert.ok(!JSON.stringify(envelope).includes(a) && !JSON.stringify(envelope).includes('key_models'));
 });
 
 test('adding a key: no touch if registering gave the PRF output, and a failed touch or save can be retried', async () => {
