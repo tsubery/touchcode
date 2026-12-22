@@ -756,6 +756,44 @@ test('opening on a site keeps only its codes; the rest are dropped and counted',
   assert.equal((await vault.openWithSecurityKey(loaded, RP_ID)).withheld, undefined);
 });
 
+test('adding a key: no touch if registering gave the PRF output, and a failed touch or save can be retried', async () => {
+  const { vault, enroll, evaluatePrf, only } = setup();
+  const first = enroll('First');
+  await vault.createVault({ keys: [first], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  let touches = 0;
+  vault.evaluatePrf = (slots) => {
+    touches += 1;
+    return evaluatePrf(slots);
+  };
+
+  const spare = enroll('Spare');
+  only(first); // the other connected key answers
+  await assert.rejects(vault.addSecurityKeySlot(spare), { name: 'NotAllowedError' });
+  only();
+  const { mutate } = vault;
+  vault.mutate = async () => {
+    throw new Error('offline');
+  };
+  await assert.rejects(vault.addSecurityKeySlot(spare), /offline/);
+  vault.mutate = mutate;
+  await vault.addSecurityKeySlot(spare);
+  assert.equal(touches, 2, 'the touch before the failed save is not asked for again');
+  assert.equal(spare.prfOutput, null, 'the secret is dropped once saved');
+
+  const oneTouch = enroll('One touch');
+  oneTouch.prfSalt = new Uint8Array(nodeRandom(32));
+  oneTouch.prfOutput = (await evaluatePrf([{ credential_id: toBase64Url(oneTouch.credentialId), prf_salt: toBase64Url(oneTouch.prfSalt) }])).output;
+  await vault.addSecurityKeySlot(oneTouch);
+  assert.equal(touches, 2);
+
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  for (const key of [spare, oneTouch]) {
+    only(key);
+    await vault.openWithSecurityKey(loaded, RP_ID);
+  }
+});
+
 test('a browser-only key registered again for every browser: other browsers unlock with the shared slot', async () => {
   const { vault, enroll } = setup();
   const own = enroll('Blue key'); // rpId RP_ID: this Chrome's own ID

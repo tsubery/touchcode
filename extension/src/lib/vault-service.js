@@ -105,8 +105,14 @@ function missingEntries(payload, imported) {
   return out;
 }
 
-function fido2Base({ credentialId, rpId, label }) {
-  return { type: 'fido2-prf', label: validateKeyName(label), rp_id: rpId, credential_id: toBase64Url(credentialId), prf_salt: toBase64Url(randomBytes(32)) };
+function fido2Base({ credentialId, rpId, label, prfSalt }) {
+  return { type: 'fido2-prf', label: validateKeyName(label), rp_id: rpId, credential_id: toBase64Url(credentialId), prf_salt: toBase64Url(prfSalt) };
+}
+
+function forgetSecret(key) {
+  key.prfOutput?.fill(0);
+  key.prfOutput = null;
+  key.prfSalt = null;
 }
 
 export class VaultService {
@@ -360,23 +366,31 @@ export class VaultService {
 
   // ---- slot management (vault must be unlocked) ----
 
-  // Wraps the data key for one enrolled key; costs one touch of that key.
-  async #keySlot(vaultId, dekRaw, key) {
+  // Wraps the data key for one enrolled key. Costs one touch of that key unless
+  // registering it already gave its PRF output. The output stays on `key` until
+  // the slot is saved, so a retry does not ask for the same touch again.
+  async #keySlot(vaultId, dekRaw, key, onTouch) {
+    key.prfSalt ??= randomBytes(32);
     const base = fido2Base(key);
-    const { output } = await this.evaluatePrf([{ ...base, id: 'pending' }]);
-    return makeSlot({ vaultId, base, secret: output, dekRaw });
+    if (!key.prfOutput) {
+      onTouch?.(key.label);
+      key.prfOutput = (await this.evaluatePrf([{ ...base, id: 'pending' }])).output;
+    }
+    return makeSlot({ vaultId, base, secret: key.prfOutput, dekRaw });
   }
 
   async addSecurityKeySlot(key) {
     const session = await store.getSession();
     assert(session, 'vault is locked');
     const slot = await this.#keySlot(session.vaultId, session.dekRaw, key);
-    return this.mutate(`add key ${slot.label}`, ({ header }) => {
+    const saved = await this.mutate(`add key ${slot.label}`, ({ header }) => {
       const active = activeSlots(header);
       assert(!active.some((s) => s.credential_id === slot.credential_id), 'This security key is already enrolled for this vault.');
       assert(header.slots.length < MAX_SLOTS, `A vault holds at most ${MAX_SLOTS} keys, revoked ones included. Create a new vault to start over.`);
       header.slots.push(slot);
     });
+    forgetSecret(key);
+    return saved;
   }
 
   // A backup the private key opens, outside the browser: the slot secret is
@@ -432,8 +446,8 @@ export class VaultService {
   // ---- creation ----
 
   // Creates version 1 with every enrolled key. `keys` are { credentialId,
-  // rpId, label }; each key is touched once more here to derive its slot key.
-  // onTouch(label) runs before each touch so the page can say which key.
+  // rpId, label, prfSalt, prfOutput }, see enrollSecurityKey. onTouch(label)
+  // runs before each further touch so the page can say which key.
   async createVault({ keys, recoveryCodeBytes, onTouch }) {
     assert(Array.isArray(keys) && keys.length >= 1 && keys.length < MAX_SLOTS, `Enroll 1 to ${MAX_SLOTS - 1} security keys.`);
     assertBytes(recoveryCodeBytes, 'recovery code', 32);
@@ -443,10 +457,7 @@ export class VaultService {
     const vaultId = toBase64Url(randomBytes(16));
     const dekRaw = randomBytes(DEK_BYTES);
     const keySlots = [];
-    for (const key of keys) {
-      onTouch?.(key.label);
-      keySlots.push(await this.#keySlot(vaultId, dekRaw, key));
-    }
+    for (const key of keys) keySlots.push(await this.#keySlot(vaultId, dekRaw, key, onTouch));
     const recoverySlot = await makeSlot({ vaultId, base: { type: 'recovery-code', label: 'Recovery code' }, secret: recoveryCodeBytes, dekRaw });
 
     const now = new Date().toISOString();
@@ -455,6 +466,7 @@ export class VaultService {
     const envelope = await sealEnvelope({ header, dekRaw, payload });
     const filename = filenameForVersion(1);
     await this.backend.createFinal(filename, serializeEnvelope(envelope));
+    keys.forEach(forgetSecret);
     log.info('vault created', { vaultId, keys: keySlots.length });
     await store.startSession({ dekRaw, vaultId, slotId: keySlots[0].id });
     await this.#remember(envelope, filename);

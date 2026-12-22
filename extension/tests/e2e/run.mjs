@@ -391,6 +391,75 @@ try {
   assert.ok(await page.locator('#bulk-panel').isHidden(), 'bulk import closes after saving');
   step('bulk import from LastPass Authenticator: 2 new codes, the duplicate and the push-only account skipped');
 
+  // 15. A second key while the first stays connected. When the first one answers
+  // the second touch, the browser ends the request; the new key can be finished.
+  const presence = (id, enabled) => cdp.send('WebAuthn.setAutomaticPresenceSimulation', { authenticatorId: id, enabled });
+  const { authenticatorId: spareId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: { protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'usb', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true },
+  });
+  const spareCredentials = async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId: spareId })).credentials;
+  // Most real keys give no PRF output while registering, unlike this virtual one.
+  await page.evaluate(() => {
+    const create = navigator.credentials.create.bind(navigator.credentials);
+    window.restoreCreate = () => (navigator.credentials.create = create);
+    navigator.credentials.create = (options) => {
+      options.publicKey.extensions = { prf: {} };
+      return create(options);
+    };
+    // Holds the second touch until the test has switched which key answers.
+    const get = navigator.credentials.get.bind(navigator.credentials);
+    const gate = new Promise((resolve) => (window.openGate = resolve));
+    navigator.credentials.get = async (options) => {
+      await gate;
+      return get(options);
+    };
+  });
+  await presence(authenticatorId, false);
+  await page.bringToFront(); // Chromium refuses to register keys in a background tab
+  await page.fill('#newkey-label', 'Spare key');
+  await page.click('#add-key');
+  await waitStatus(/“Spare key” is registered. Touch it once more/);
+  await presence(spareId, false);
+  await presence(authenticatorId, true);
+  await page.evaluate(() => window.openGate());
+  await page.locator('#key-unfinished').waitFor({ state: 'visible' });
+  assert.match(await waitStatus(/did not answer/), /“Spare key” is registered/);
+  assert.doesNotMatch(await page.textContent('#slots'), /Spare key/);
+  await presence(authenticatorId, false);
+  await presence(spareId, true);
+  await page.click('#key-finish');
+  await waitStatus(/Added key “Spare key”/);
+  assert.equal(await page.locator('#key-unfinished').isVisible(), false);
+  assert.equal((await spareCredentials()).length, 1, 'finishing did not register the key again');
+  await page.click('#lock');
+  await page.locator('#v-locked').waitFor({ state: 'visible' });
+  await page.click('#unlock-key');
+  await page.locator('#v-unlocked').waitFor({ state: 'visible' });
+  assert.match(await page.textContent('#v-meta'), /Unlocked with “Spare key”/);
+  step('second key added with the first still connected, finishing after the wrong key answered');
+
+  // A key that gives its PRF output while registering needs one touch only.
+  await page.evaluate(() => window.restoreCreate());
+  await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: spareId });
+  const { authenticatorId: thirdId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: { protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'usb', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: true, automaticPresenceSimulation: true },
+  });
+  let asserted = 0;
+  const count = () => (asserted += 1);
+  cdp.on('WebAuthn.credentialAsserted', count);
+  await page.fill('#newkey-label', 'Third key');
+  await page.click('#add-key');
+  await waitStatus(/Added key “Third key”/);
+  assert.equal(asserted, 0, 'no second touch');
+  cdp.off('WebAuthn.credentialAsserted', count);
+  await page.click('#lock');
+  await page.locator('#v-locked').waitFor({ state: 'visible' });
+  await page.click('#unlock-key');
+  await page.locator('#v-unlocked').waitFor({ state: 'visible' });
+  assert.match(await page.textContent('#v-meta'), /Unlocked with “Third key”/);
+  await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: thirdId });
+  step('a key that gives its PRF output while registering is added with one touch, and unlocks');
+
   step('ALL E2E CHECKS PASSED');
 } catch (err) {
   failed = true;

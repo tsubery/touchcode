@@ -126,17 +126,29 @@ async function checkAuthenticatorData(authData, rpId) {
   return parsed;
 }
 
-// Registers a new credential with PRF enabled. Returns its ID.
-// excludeCredentialIds (b64url) makes the browser refuse a key that already
-// holds one of them, so the same physical key is not enrolled twice.
-// rpIds: the relying party IDs to try, in order; the default prefers SHARED_RP_ID.
-export async function enrollSecurityKey({ label, excludeCredentialIds = [], rpIds = localRpIds() }) {
-  assert(webauthnAvailable(), 'WebAuthn is not available in this context');
-  return firstClaimable(rpIds, (rpId) => enrollFor(rpId, { label, excludeCredentialIds }));
+function prfBytes(first) {
+  const output = new Uint8Array(first instanceof ArrayBuffer ? first : first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength));
+  assertBytes(output, 'PRF output', 32);
+  return output;
 }
 
-async function enrollFor(rpId, { label, excludeCredentialIds }) {
-  log.info('enrolling security key', { rpId, label, excluded: excludeCredentialIds.length });
+// Registers a new credential with PRF enabled. Returns { credentialId, rpId,
+// label, prfSalt, prfOutput }. prfOutput is null for keys that cannot evaluate
+// PRF while registering (it takes CTAP 2.2 hmac-secret-mc); those need one more
+// touch, through evaluatePrf with the same salt.
+// exclude ([{ rp_id, credential_id (b64url) }], e.g. slots) makes the browser
+// refuse a key that already holds one of them, so the same physical key is not
+// enrolled twice. A key recognizes only those of the relying party being
+// registered, so the others are not sent.
+// rpIds: the relying party IDs to try, in order; the default prefers SHARED_RP_ID.
+export async function enrollSecurityKey({ label, exclude = [], rpIds = localRpIds() }) {
+  assert(webauthnAvailable(), 'WebAuthn is not available in this context');
+  return firstClaimable(rpIds, (rpId) => enrollFor(rpId, { label, excludeIds: exclude.filter((c) => c.rp_id === rpId).map((c) => c.credential_id) }));
+}
+
+async function enrollFor(rpId, { label, excludeIds }) {
+  log.info('enrolling security key', { rpId, label, excluded: excludeIds.length });
+  const prfSalt = randomBytes(32);
   const cred = await navigator.credentials.create({
     publicKey: {
       rp: { id: rpId, name: 'Touchcode' },
@@ -153,11 +165,11 @@ async function enrollFor(rpId, { label, excludeCredentialIds }) {
         requireResidentKey: false,
         userVerification: 'required',
       },
-      excludeCredentials: excludeCredentialIds.map((id) => ({ type: 'public-key', id: fromBase64Url(id) })),
+      excludeCredentials: excludeIds.map((id) => ({ type: 'public-key', id: fromBase64Url(id) })),
       hints: ['security-key'],
       attestation: 'none',
       timeout: TIMEOUT_MS,
-      extensions: { prf: {} },
+      extensions: { prf: { eval: { first: prfSalt } } },
     },
   });
   assert(cred, 'credential creation returned nothing');
@@ -167,8 +179,13 @@ async function enrollFor(rpId, { label, excludeCredentialIds }) {
   const authData = cred.response.getAuthenticatorData ? new Uint8Array(cred.response.getAuthenticatorData()) : null;
   if (authData) await checkAuthenticatorData(authData, rpId);
   const credentialId = new Uint8Array(cred.rawId);
-  log.info('security key enrolled', { credentialIdBytes: credentialId.length });
-  return { credentialId, rpId, label };
+  // hmac-secret gives a different output without user verification, which only
+  // the authenticator data proves; without it, ask again rather than risk a
+  // slot that never opens.
+  const first = authData ? ext.prf.results?.first : null;
+  const prfOutput = first ? prfBytes(first) : null;
+  log.info('security key enrolled', { credentialIdBytes: credentialId.length, prfAtCreation: !!prfOutput });
+  return { credentialId, rpId, label, prfSalt, prfOutput };
 }
 
 // Evaluates PRF for one of the given slots. The person picks which key to touch;
@@ -210,8 +227,7 @@ async function evaluateFor(rpId, slots) {
   assert(slot, 'the key that answered is not one of the vault slots', { usedIdLength: usedId.length });
   const first = assertion.getClientExtensionResults?.().prf?.results?.first;
   assert(first, 'the browser returned no PRF result; the key may not support hmac-secret');
-  const output = new Uint8Array(first instanceof ArrayBuffer ? first : first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength));
-  assertBytes(output, 'PRF output', 32);
+  const output = prfBytes(first);
   log.info('PRF evaluated', { slot: slot.id });
   return { slot, output };
 }

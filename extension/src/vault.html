@@ -139,6 +139,10 @@
         <button id="add-key">Add security key</button>
         <button id="new-recovery">Replace recovery code</button>
       </div>
+      <div id="key-unfinished" class="panel" hidden>
+        <p class="small"><strong id="key-unfinished-name"></strong> is registered but not in the vault yet. Unplug your other security keys, press <strong>Finish adding</strong>, then touch it.</p>
+        <div class="row"><button id="key-finish" class="primary">Finish adding</button><button id="key-discard">Discard</button></div>
+      </div>
       <details id="ssh-add">
         <summary>Add an SSH key backup</summary>
         <p class="small muted">Another way back in if you lose your security keys: a code that opens the vault, encrypted to your SSH public key in the <a href="https://age-encryption.org" target="_blank" rel="noopener">age</a> format. Only the public key is needed here. To use it, decrypt the code with <code>age</code> and your private key, then enter it like a recovery code. Works with ssh-ed25519 and ssh-rsa keys, including passphrase-protected ones.</p>

@@ -185,6 +185,7 @@ async function renderVault() {
   // Locked, possibly by the auto-lock: drop any secrets being added or reviewed.
   closeAdd();
   closeBulk();
+  setUnfinishedKey(null);
   allShown = false;
   try {
     loaded = await ctx.vault.loadForUnlock();
@@ -318,12 +319,11 @@ function canShare(slot, envelope) {
 // the same key, and revoking automatically could lock out the key they meant.
 async function shareKey(slot) {
   const { envelope } = await ctx.vault.current();
-  const shared = activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID).map((s) => s.credential_id);
-  setStatus(status, `Touch “${slot.label}” to register it for other browsers, then once more to add it to the vault.`, 'info');
-  const key = await withKey(() => enrollSecurityKey({ label: slot.label, excludeCredentialIds: shared, rpIds: [SHARED_RP_ID] }));
-  await withKey(() => ctx.vault.addSecurityKeySlot(key));
-  setStatus(status, `“${slot.label}” now works in Chrome, Edge and Firefox 150 or newer, wherever this vault is opened. Its “this browser only” entry still works; revoke it if you like.`, 'ok');
-  await renderVault();
+  const shared = activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID);
+  setStatus(status, `Touch “${slot.label}” to register it for other browsers. Most keys need a second touch to add it to the vault.`, 'info');
+  const key = await withKey(() => enrollSecurityKey({ label: slot.label, exclude: shared, rpIds: [SHARED_RP_ID] }));
+  setUnfinishedKey({ key, done: `“${slot.label}” now works in Chrome, Edge and Firefox 150 or newer, wherever this vault is opened. Its “this browser only” entry still works; revoke it if you like.` });
+  await finishKey();
 }
 
 async function renameSlot(slot) {
@@ -534,8 +534,8 @@ function renderCreate() {
 async function createEnroll() {
   const label = validateKeyName($('#create-label').value.trim() || `Security key ${pendingKeys.length + 1}`);
   assert(!pendingKeys.some((k) => k.label === label), 'Give each key its own name so you can tell them apart.');
-  const key = await withKey(() => enrollSecurityKey({ label, excludeCredentialIds: pendingKeys.map((k) => k.credentialIdB64) }));
-  pendingKeys.push({ ...key, credentialIdB64: toBase64Url(key.credentialId) });
+  const key = await withKey(() => enrollSecurityKey({ label, exclude: pendingKeys.map((k) => ({ rp_id: k.rpId, credential_id: toBase64Url(k.credentialId) })) }));
+  pendingKeys.push(key);
   if (!pendingRecovery) {
     pendingRecovery = newRecoveryCode();
     $('#create-code').textContent = pendingRecovery.code;
@@ -553,7 +553,7 @@ async function createFinish() {
     ctx.vault.createVault({
       keys: pendingKeys,
       recoveryCodeBytes: pendingRecovery.bytes,
-      onTouch: (label) => setStatus(status, `Touch “${label}” now.`, 'info'),
+      onTouch: (label) => setStatus(status, `Touch “${label}” now. If a different key blinks, unplug that one and try again.`, 'info'),
     }),
   );
   pendingKeys = [];
@@ -566,17 +566,43 @@ async function createFinish() {
 
 // ---------------------------------------------------------------- keys
 
+// { key, done }: a key the browser has registered but whose slot is not saved.
+// Kept so that a failed second touch (for example because another connected key
+// answered, which ends the browser's request) can be retried on its own.
+let unfinishedKey = null;
+
+function setUnfinishedKey(next) {
+  // The old key's secret is not zeroed: a save still running may be using it.
+  unfinishedKey = next;
+  show($('#key-unfinished'), false);
+}
+
+async function finishKey() {
+  const { key, done } = unfinishedKey;
+  if (!key.prfOutput) setStatus(status, `“${key.label}” is registered. Touch it once more to add it to the vault. If a different key blinks, unplug that one.`, 'info');
+  try {
+    await ctx.vault.addSecurityKeySlot(key);
+  } catch (err) {
+    if (unfinishedKey?.key !== key) throw err; // discarded, or locked, meanwhile
+    $('#key-unfinished-name').textContent = `“${key.label}”`;
+    show($('#key-unfinished'));
+    if (err instanceof DOMException) throw new Error(`“${key.label}” is registered, but it did not answer the second request. If you have other security keys plugged in, unplug them and press Finish adding.`);
+    throw err;
+  }
+  setUnfinishedKey(null);
+  setStatus(status, done, 'ok');
+  await renderVault();
+}
+
 async function addKey() {
   const label = validateKeyName($('#newkey-label').value.trim() || `${browserLabel()} key`);
   const { envelope } = await ctx.vault.current();
   assert(!activeSlots(envelope).some((s) => s.label === label), `A key named “${label}” already exists. Give this one its own name.`);
-  const enrolledHere = ctx.vault.usableKeySlots(envelope, localRpIds()).map((s) => s.credential_id);
-  const key = await withKey(() => enrollSecurityKey({ label, excludeCredentialIds: enrolledHere }));
-  setStatus(status, `Touch “${label}” once more to add it to the vault.`, 'info');
-  await withKey(() => ctx.vault.addSecurityKeySlot(key));
+  const enrolledHere = ctx.vault.usableKeySlots(envelope, localRpIds());
+  const key = await withKey(() => enrollSecurityKey({ label, exclude: enrolledHere }));
   $('#newkey-label').value = '';
-  setStatus(status, `Added key “${label}”.`, 'ok');
-  await renderVault();
+  setUnfinishedKey({ key, done: `Added key “${label}”.` });
+  await finishKey();
 }
 
 async function addSsh() {
@@ -809,6 +835,8 @@ async function main() {
     stopCodes.revealAll?.(allShown);
   });
   onKey('#add-key', addKey);
+  onKey('#key-finish', finishKey);
+  on('#key-discard', async () => setUnfinishedKey(null));
   on('#new-recovery', replaceRecovery);
   on('#export', exportVault);
   on('#add-ssh', addSsh);

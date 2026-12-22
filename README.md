@@ -95,7 +95,7 @@ Get the packed extension from the repository's Releases page, or build it yourse
 2. **Create vault:**
    1. Name your key, for example "Blue YubiKey", and enroll it (touch 1). Repeat for a spare key if you have one.
    2. Write down the recovery code and confirm its last group.
-   3. Create the vault: touch each key once more.
+   3. Create the vault. Most keys need one more touch each here; keys with CTAP 2.2 `hmac-secret-mc` don't.
 3. **Add codes.** Press **Add code** and choose how:
    - **QR image:** pick a screenshot of the site's QR code, or paste one with Ctrl+V.
    - **Webcam:** hold the QR code (for example on your phone) up to the camera.
@@ -110,6 +110,8 @@ Get the packed extension from the repository's Releases page, or build it yourse
 At the bottom of the vault page, open **Cloud sync and backup** and choose **Connect to Homefolder**. The extension opens Homefolder's approval page with a public token link asking for `list`, `read` and `create` on `secrets/totp`. The link carries `name`, `authorization_details` ([RFC 9396](https://www.rfc-editor.org/rfc/rfc9396)), `redirect_uri` and `state`. After you approve, the token comes back through `identity.launchWebAuthFlow`. If Homefolder shows the token instead, use **Paste a token manually**.
 
 After connecting, the extension offers to copy your vault there. **Stop using Homefolder** offers to copy the newest version back into the browser.
+
+**Adding a spare key later:** unlock the vault, name the key under **Keys** and press **Add security key**. Most keys need two touches. If your other key blinks at the second touch, unplug it: the browser gives up when a different key answers. The new key stays registered, so just press **Finish adding** and touch it.
 
 **On another browser:** connect the same provider (or import an exported file), then unlock with your key. Keys are registered under a shared name, `touchcode.invalid`, that Chrome, Edge and Firefox 150 or newer all accept, so one enrollment works in all of them.
 
