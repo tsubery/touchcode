@@ -1,8 +1,6 @@
 # Touchcode
 
-*Rolling codes at a touch.*
-
-**Your two-factor codes, locked to a key you carry.** Touchcode is a browser extension for Chrome, Edge and Firefox. It keeps your TOTP codes in an end-to-end encrypted vault that only your FIDO2 security key can open, and it asks for a touch every time you need a code.
+**Your two-factor codes, verified by your hardware fingerprint scanner.** Touchcode is a browser extension for Chrome, Edge and Firefox. It keeps your TOTP codes in an end-to-end encrypted vault that only your FIDO2 security key can open. It asks for a fingerprint verification every time you need a code.
 
 <table>
   <tr>
