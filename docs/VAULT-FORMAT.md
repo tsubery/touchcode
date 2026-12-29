@@ -10,7 +10,7 @@ Each save produces one immutable file, `vault.<version>.bin`, in the vault's sto
   "version": 42,                                // equals the filename's number
   "created_at": "2026-12-16T22:11:07.280Z",
   "slots": [ /* key slots, see below */ ],
-  "revoked_slot_ids": [ "<slot id>", ... ],
+  "rekey": { "epoch": 1, "proof": "<b64url 32>" }, // absent until the DEK is first replaced
   "payload": { "alg": "A256GCM", "iv": "<b64url 12>", "ct": "<b64url>" }
 }
 ```
@@ -19,10 +19,10 @@ Everything except `payload` is the **header**.
 
 ## Keys
 
-- **DEK:** 32 random bytes, created once per vault. It encrypts the payload with AES-256-GCM.
+- **DEK:** 32 random bytes. It encrypts the payload with AES-256-GCM. It stays the same from version to version until something is revoked (see [Replacing the DEK](#replacing-the-dek)).
 - **Header authentication:** the GCM associated data is
   `"touchcode-vault/v1/header\n" + canonicalJson(header)`.
-  Changing any header byte, such as the version, a slot or the revocation list, makes decryption fail.
+  Changing any header byte, such as the version or a slot, makes decryption fail.
 
 ## Key slots
 
@@ -34,15 +34,32 @@ KEK  = HKDF-SHA256(ikm = slot secret (32 bytes), salt = hkdf_salt (32 random byt
 wrap = AES-256-GCM(KEK, iv, DEK, aad = "touchcode-vault/v1/slot\n<vault_id>\n<slot id>")
 ```
 
+That is a **direct** wrap, made when the slot secret is at hand. Each slot secret also gives an X25519 key pair, so that a new DEK can be wrapped without it:
+
+```
+private key = HKDF-SHA256(ikm = slot secret, salt = hkdf_salt, info = "touchcode-vault/v1/x25519/<type>/<slot id>")
+```
+
+A **sealed** wrap has an extra field, `epk`, the public half of a key pair made for this one wrap. Its KEK is:
+
+```
+KEK = HKDF-SHA256(ikm = X25519(ephemeral private key, slot public key), salt = hkdf_salt,
+                  info = "touchcode-vault/v1/seal/<type>/<slot id>/<epk>/<slot public key>")
+```
+
+Both public keys are written in base64url. To open it, recreate the private key from the slot secret and use `X25519(private key, epk)`. `hkdf_salt` never changes during a slot's life, because the key pair depends on it.
+
+Slot public keys are in the payload (`slot_keys`), not the header. Anyone who knows them can wrap a DEK of their own choice for those slots, so a storage provider that saw them could forge a version.
+
 | `type` | Slot secret | Extra fields |
 |---|---|---|
 | `fido2-prf` | The WebAuthn PRF output: the authenticator's `hmac-secret` over `SHA-256("WebAuthn PRF" ‖ 0x00 ‖ prf_salt)` | `rp_id`, `credential_id`, `prf_salt` |
 | `recovery-code` | 32 random bytes, shown once as 13 groups of 4 base32 characters | none |
 | `ssh-age` | 32 random bytes, in the same code form, encrypted to an SSH public key | `ssh_key`, `age` |
 
-Common slot fields: `id`, `type`, `label`, `created_at`, `hkdf_salt`, `wrap: {iv, ct}`. Readers must reject unknown slot types; `ssh-age` was added without a format version bump, so builds older than it refuse vaults that contain one.
+Common slot fields: `id`, `type`, `label`, `created_at`, `hkdf_salt`, `wrap: {iv, ct, epk?}`. Readers must reject unknown slot types; `ssh-age` was added without a format version bump, so builds older than it refuse vaults that contain one.
 
-`label` names the key, such as "Blue YubiKey", 1 to 64 characters for security keys. It is in the header, so the unlock screen can say which keys to touch, and every browser shows the same names. Headers aren't encrypted, so the storage provider sees the names too. A vault can hold any number of security keys, up to 32 slots in all, revoked ones included. Each browser install that should unlock with a key enrolls that key once, and the same key can't be enrolled twice for one install. Renaming a key writes a new version with only that `label` changed.
+`label` names the key, such as "Blue YubiKey", 1 to 64 characters for security keys. It is in the header, so the unlock screen can say which keys to touch, and every browser shows the same names. Headers aren't encrypted, so the storage provider sees the names too. A vault can hold any number of security keys, up to 32 slots in all. Each browser install that should unlock with a key enrolls that key once, and the same key can't be enrolled twice for one install. Renaming a key writes a new version with only that `label` changed.
 
 `rp_id` is the WebAuthn relying party ID:
 - **`touchcode.invalid`, the shared ID (preferred):** Chrome and Edge (`ExtensionCanAssertRpId` in Chromium's `chrome_web_authentication_delegate.cc`, checked with Chromium 160) and Firefox 150 and newer (bug 1956484, `ExtensionCanClaimRpId` in `dom/webauthn/WebAuthnUtil.cpp`) let an extension page claim a non-public-suffix domain it has host permission for. Both builds declare host permission for `https://touchcode.invalid/*` only. `.invalid` never resolves (RFC 6761), so no website can claim it. One enrollment therefore works in every such browser, and also in any other extension that has access to `touchcode.invalid` (for example one with access to all sites). User verification and the vault's credential IDs and salts are still required.
@@ -68,7 +85,17 @@ jq -r '.slots[] | select(.type == "ssh-age" and .label == "alice@laptop") | .age
   | age -d -i ~/.ssh/id_ed25519
 ```
 
-Check that the slot's `id` is not listed in `revoked_slot_ids`; revoked backups still decrypt but no longer open new versions.
+A backup taken from an older file opens that file, and newer ones until it is revoked.
+
+## Replacing the DEK
+
+Revoking a slot and replacing the recovery code both write a new version with a new random DEK:
+
+1. The revoked slot is left out.
+2. The new DEK is sealed to the public key of every other slot, from `slot_keys`. No key is touched and no code is typed.
+3. `rekey` is set, and stays the same until the next replacement:
+   - `epoch` counts the replacements.
+   - `proof` is `HKDF-SHA256(ikm = previous DEK, salt = 32 zero bytes, info = "touchcode-vault/v1/rekey/<vault_id>/<epoch>")`. It lets a browser still unlocked with the previous DEK recognize the change, and tells it nothing about the new DEK.
 
 ## Payload (plaintext)
 
@@ -85,6 +112,7 @@ Check that the slot's `id` is not listed in `revoked_slot_ids`; revoked backups 
     "created_at": "...", "updated_at": "..."
   }],
   "key_models": { "<slot id>": "<AAGUID>" },   // optional; the model of each security key, for display
+  "slot_keys": { "<slot id>": "<b64url 32>" }, // X25519 public key of each slot, see "Key slots"
   "pad": "    "                               // spaces so the plaintext is a multiple of 1024 bytes
 }
 ```
@@ -92,9 +120,9 @@ Check that the slot's `id` is not listed in `revoked_slot_ids`; revoked backups 
 ## Rules
 
 1. **Append-only.** Write `vault.<N+1>.bin` as an exact, never-overwritten filename (`Final: true` on Homefolder). `N` is the highest version number among **all** files in the location, including files that fail to verify. A conflict means another device won the race: re-read and re-apply the change.
-2. **Reading.** Take the newest file that decrypts with the DEK. Skip and log files that don't.
-3. **Rollback.** Each browser remembers the highest version it has verified, per storage location and `vault_id`. It refuses to load anything older from that location.
-4. **Revoking** a slot stops it from opening **new** versions only. Older versions and exported files stay readable with it. If a key was lost, delete the older versions at the provider (browser storage keeps only the newest 10), or create a new vault.
+2. **Reading.** Take the newest file that decrypts with the DEK. Skip and log files that don't, with one exception: if a file's `rekey.proof` matches the DEK in use, that DEK was replaced. Lock and unlock again. Never save on top with the old DEK, which would undo a revocation.
+3. **Rollback.** Each browser remembers the highest version it has verified, per storage location and `vault_id`. It refuses to load anything older from that location. It also remembers the highest `rekey.epoch`, and skips files with a lower one.
+4. **Revoking** a slot replaces the DEK, so the slot opens no version written from then on. Older versions and exported files stay readable with it: if a key was lost, delete them (browser storage keeps only the newest 10, and the extension offers to delete those).
 
 ## Export files
 
@@ -103,5 +131,5 @@ An export is one version file, byte for byte: canonical JSON as above, named `to
 Importing a file:
 - **Empty location:** the file is stored unchanged as `vault.<version>.bin`. Its version number is sealed into the header, so it can't be renumbered without the DEK. It's refused if this browser has already seen a higher version of that vault there (rule 3).
 - **Same vault, newer than every file there:** stored unchanged. This is how switching providers carries the vault along.
-- **Same vault, not newer:** the vault must be unlocked. Entries the file has and the vault lacks (by `id`, or by `secret`) are added in a new version. Deleted codes come back this way.
+- **Same vault, not newer:** the vault must be unlocked. Entries the file has and the vault lacks (by `id`, or by `secret`) are added in a new version. Deleted codes come back this way. A file from another `rekey.epoch` has another DEK, so it needs one of its own keys or its recovery code, like a different vault.
 - **Different vault:** the same merge, once the file opens with one of its security keys enrolled in this browser, or its recovery code.

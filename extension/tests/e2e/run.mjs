@@ -293,6 +293,14 @@ try {
   assert.ok(!server.log.some((l) => l.result === 'unauthorized' && l.path !== '/favicon.ico'), 'every request carried the token');
   step(`server holds ${files.length} immutable encrypted version(s), no plaintext`);
 
+  // 11b. Revoking in the cloud, where Touchcode can't delete the older files: it says which ones to delete.
+  await page.locator('#slots tr', { has: page.locator('.one-browser') }).locator('button.revoke').click();
+  assert.match(await waitStatus(/was revoked/), /delete them yourself.*folder secrets\/totp\), every file numbered below vault\.0000000005\.bin/);
+  assert.match(dialogs.at(-1), /^confirm: Revoke “Blue key”/, 'no offer to delete');
+  assert.ok(server.files.has('secrets/totp/vault.0000000005.bin') && server.files.has('secrets/totp/vault.0000000004.bin'));
+  assert.equal(await page.locator('#slots tr[data-slot-type="fido2-prf"]').count(), 1);
+  step('revoked in Homefolder; the older files are named for deleting by hand');
+
   // 12. A code from the webcam in Homefolder, then back to browser storage, taking the newer version along.
   // The domain guess follows the link as it is typed, and stops once the domains are edited.
   await page.click('#add-open');
@@ -314,9 +322,9 @@ try {
   await page.click('#add');
   await waitStatus(/Added Second/);
   await openStorage();
-  assert.ok(server.files.has('secrets/totp/vault.0000000005.bin'));
+  assert.ok(server.files.has('secrets/totp/vault.0000000006.bin'));
   await page.click('#storage-disconnect');
-  assert.match(await waitStatus(/Copied vault version|not copied/), /Copied vault version 5/);
+  assert.match(await waitStatus(/Copied vault version|not copied/), /Copied vault version 6/);
   await page.locator('#v-locked').waitFor({ state: 'visible' });
   assert.equal(await page.textContent('#storage-name'), 'This browser');
   await page.click('#unlock-key');
@@ -555,14 +563,51 @@ try {
   await page.click('#add-key');
   await waitStatus(/Added key “Third key”/);
   assert.equal(asserted, 0, 'no second touch');
-  cdp.off('WebAuthn.credentialAsserted', count);
   await page.click('#lock');
   await page.locator('#v-locked').waitFor({ state: 'visible' });
   await page.click('#unlock-key');
   await page.locator('#v-unlocked').waitFor({ state: 'visible' });
   assert.equal(await usedKey(), 'Third key');
-  await cdp.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId: thirdId });
   step('a key that gives its PRF output while registering is added with one touch, and unlocks');
+
+  // 16. Revoking a key while another one is away (its presence is off): no touch, and that one still unlocks.
+  const slotRow = (name) => page.locator(`#slots tr[data-slot-name="${name}"]`);
+  const relockAndUnlock = async () => {
+    await page.click('#lock');
+    await page.locator('#v-locked').waitFor({ state: 'visible' });
+    await page.click('#unlock-key');
+    await page.locator('#v-unlocked').waitFor({ state: 'visible' });
+  };
+  asserted = 0;
+  await slotRow('Spare key').locator('button.revoke').click();
+  await waitStatus(/“Spare key” was revoked\. Older versions in this browser were deleted/);
+  assert.equal(asserted, 0, 'revoking takes no touch');
+  assert.match(dialogs.at(-2), /Everything else that opens it keeps working/);
+  assert.match(dialogs.at(-1), /Delete the \d+ older version/);
+  assert.equal(await slotRow('Spare key').count(), 0);
+  assert.equal(await usedKey(), 'Third key', 'still unlocked');
+  await presence(thirdId, false);
+  await presence(authenticatorId, true);
+  await relockAndUnlock();
+  assert.equal(await usedKey(), 'Blue key');
+  assert.equal(await page.locator('#codes .code-row').count(), 4);
+  step('one key revoked without a touch; the key that was away still unlocks');
+
+  // 17. Replacing the recovery code.
+  await page.click('#new-recovery');
+  await waitStatus(/Recovery code replaced/);
+  const newCode = (await page.textContent('#new-recovery-code')).trim();
+  await relockAndUnlock();
+  await page.click('#lock');
+  await page.locator('#v-locked').waitFor({ state: 'visible' });
+  await page.locator('#recovery-unlock').evaluate((d) => (d.open = true));
+  await page.fill('#unlock-code', recoveryCode);
+  await page.click('#unlock-code-btn');
+  await waitStatus(/does not match/);
+  await page.fill('#unlock-code', newCode);
+  await page.click('#unlock-code-btn');
+  await page.locator('#v-unlocked').waitFor({ state: 'visible' });
+  step('recovery code replaced: the old one is refused, the new one and the key unlock');
 
   step('ALL E2E CHECKS PASSED');
 } catch (err) {

@@ -11,7 +11,7 @@ import { ext } from './ext.js';
 import { createLogger, setLogLevel } from './log.js';
 
 const log = createLogger('store');
-const KEYS = { config: 'tc.config', cache: 'tc.cache', highest: 'tc.highestSeen', settings: 'tc.settings' };
+const KEYS = { config: 'tc.config', cache: 'tc.cache', highest: 'tc.highestSeen', epochs: 'tc.highestEpoch', settings: 'tc.settings' };
 const SESSION_KEY = 'tc.session';
 export const AUTOLOCK_ALARM = 'tc-autolock';
 // The auto-lock only covers the settings page: codes always take a touch.
@@ -83,15 +83,26 @@ export async function getHighestSeen(backendId, vaultId) {
   return Math.max(all[`${backendId}|${vaultId}`] ?? 0, legacy);
 }
 
-export async function noteSeen(backendId, vaultId, version) {
+// The newest data key generation (epochOf) seen there. Anything written with an
+// older key later on is a stale browser or a revoked key at work.
+export async function getHighestEpoch(backendId, vaultId) {
+  return (await getLocal(KEYS.epochs))?.[`${backendId}|${vaultId}`] ?? 0;
+}
+
+async function raise(storageKey, key, value) {
+  const all = (await getLocal(storageKey)) ?? {};
+  if ((all[key] ?? 0) >= value) return;
+  all[key] = value;
+  await setLocal(storageKey, all);
+  log.debug('highest seen updated', { storageKey, key, value });
+}
+
+export async function noteSeen(backendId, vaultId, version, epoch) {
   assertInt(version, 'version', { min: 1 });
+  assertInt(epoch, 'epoch', { min: 0 });
   const key = `${backendId}|${vaultId}`;
-  const all = (await getLocal(KEYS.highest)) ?? {};
-  if ((all[key] ?? 0) < version) {
-    all[key] = version;
-    await setLocal(KEYS.highest, all);
-    log.debug('highest seen version updated', { backendId, vaultId, version });
-  }
+  await raise(KEYS.highest, key, version);
+  await raise(KEYS.epochs, key, epoch);
 }
 
 // ---- session -------------------------------------------------------------
@@ -112,13 +123,14 @@ export async function startSession({ dekRaw, vaultId, slotId }) {
   log.info('vault unlocked', { vaultId, slotId, autoLockMinutes });
 }
 
-// Restarts the auto-lock countdown while the vault is being worked on.
+// Restarts the auto-lock countdown while the vault is being worked on, and
+// switches to dekRaw if the vault got a new data key.
 // Never revives an expired session. Returns whether it was extended.
-export async function touchSession() {
+export async function touchSession({ dekRaw } = {}) {
   const s = (await ext().storage.session.get(SESSION_KEY))?.[SESSION_KEY];
   if (!s || Date.now() >= s.unlockedUntil) return false;
   const { autoLockMinutes } = await getSettings();
-  await saveSession({ ...s, unlockedUntil: Date.now() + autoLockMinutes * 60_000 });
+  await saveSession({ ...s, ...(dekRaw && { dek: toBase64Url(dekRaw) }), unlockedUntil: Date.now() + autoLockMinutes * 60_000 });
   log.debug('auto-lock postponed', { autoLockMinutes });
   return true;
 }

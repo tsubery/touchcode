@@ -260,8 +260,42 @@ try {
   await click('#unlock-key');
   await visible('#v-unlocked');
   assert.equal(await js(() => [...document.querySelectorAll('#slots tr')].find((r) => /in use/.test(r.textContent))?.dataset.slotName), 'Spare key');
-  await wd('DELETE', `${S}/webauthn/authenticator/${spare}`);
   step('second key enrolled and unlocks on its own');
+
+  // Revoke the first key: no touch of the other one, which still unlocks.
+  const acceptDialog = async (re) => {
+    const until = Date.now() + 15_000;
+    for (;;) {
+      const message = await wd('GET', `${S}/alert/text`).catch(() => null);
+      if (message) {
+        assert.match(message, re);
+        await wd('POST', `${S}/alert/accept`, {});
+        return;
+      }
+      assert.ok(Date.now() < until, `no dialog ${re}`);
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  };
+  const spareSigns = async () => (await wd('GET', `${S}/webauthn/authenticator/${spare}/credentials`)).reduce((n, c) => n + c.signCount, 0);
+  const signsBefore = await spareSigns();
+  await click('#slots tr[data-slot-name="Virtual key"] button.revoke');
+  await acceptDialog(/Everything else that opens it keeps working/);
+  await acceptDialog(/Delete the \d+ older version/);
+  await waitStatus(/“Virtual key” was revoked/);
+  assert.equal(await spareSigns(), signsBefore, 'revoking takes no touch');
+  await click('#lock');
+  await visible('#v-locked');
+  await click('#unlock-key');
+  await visible('#v-unlocked');
+  assert.equal(await js(() => document.querySelectorAll('#slots tr[data-slot-type="fido2-prf"]').length), 1);
+  await click('#lock');
+  await visible('#v-locked');
+  await js(() => (document.querySelector('#recovery-unlock').open = true));
+  await type('#unlock-code', recoveryCode);
+  await click('#unlock-code-btn');
+  await visible('#v-unlocked');
+  await wd('DELETE', `${S}/webauthn/authenticator/${spare}`);
+  step('first key revoked without a touch; the second key and the recovery code still unlock');
 
   step('ALL FIREFOX CHECKS PASSED');
 } catch (err) {

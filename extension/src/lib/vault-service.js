@@ -15,17 +15,21 @@ import * as store from './store.js';
 import { ageEncryptToSsh } from './age.js';
 import { parseSshPublicKey } from './ssh.js';
 import {
-  activeSlots,
   CODE_SLOT_TYPES,
+  epochOf,
   filenameForVersion,
   headerOf,
+  makeRekey,
   makeSlot,
   openEnvelope,
   newRecoveryCode,
   parseEnvelope,
   parseRecoveryCode,
+  replacesKey,
+  resealSlot,
   sealEnvelope,
   serializeEnvelope,
+  slotPublicKey,
   unwrapDek,
   versionFromFilename,
   FORMAT,
@@ -66,11 +70,22 @@ export class NoVaultError extends Error {
   }
 }
 
-// Importing codes from a different vault needs that vault's own key.
+// The file needs a key or code of its own: it is another vault, or this one
+// from before or after its data key was replaced.
 export class ForeignVaultError extends Error {
-  constructor() {
-    super('This file is a different vault. Its recovery code is needed to read its codes.');
+  constructor(sameVault) {
+    super(sameVault
+      ? 'This file was saved before or after a key was revoked or the recovery code was replaced. The recovery code it had then is needed to read it.'
+      : 'This file is a different vault. Its recovery code is needed to read its codes.');
     this.name = 'ForeignVaultError';
+  }
+}
+
+// Another browser replaced the data key, so the unlocked one is of no more use.
+export class VaultRekeyedError extends Error {
+  constructor() {
+    super('A key was revoked or the recovery code was replaced in another browser, which locked this one. Unlock again, then redo your last change.');
+    this.name = 'VaultRekeyedError';
   }
 }
 
@@ -113,6 +128,10 @@ function fido2Base({ credentialId, rpId, label, prfSalt }) {
 // model someone owns is nobody else's business.
 function rememberModel(payload, slot, key) {
   if (key.aaguid) payload.key_models = { ...payload.key_models, [slot.id]: key.aaguid };
+}
+
+function rememberPublicKey(payload, slot, publicKey) {
+  payload.slot_keys = { ...payload.slot_keys, [slot.id]: publicKey };
 }
 
 function forgetSecret(key) {
@@ -167,7 +186,7 @@ export class VaultService {
 
   async #remember(envelope, filename) {
     await store.setCache(this.backend.id, envelope, filename);
-    await store.noteSeen(this.backend.id, envelope.vault_id, envelope.version);
+    await store.noteSeen(this.backend.id, envelope.vault_id, envelope.version, epochOf(envelope));
   }
 
   // The cached envelope, only if it came from this backend.
@@ -187,6 +206,7 @@ export class VaultService {
         try {
           const envelope = await this.fetchEnvelope(v.filename);
           await this.#checkRollback(envelope, skipped);
+          assert(epochOf(envelope) >= (await store.getHighestEpoch(this.backend.id, envelope.vault_id)), 'written with a vault key that has been replaced');
           return { envelope, filename: v.filename, source: 'remote' };
         } catch (err) {
           if (err instanceof RollbackError || err instanceof BackendError) throw err;
@@ -209,7 +229,7 @@ export class VaultService {
   // rpIds: the relying party IDs this browser can use (one or a list).
   usableKeySlots(envelope, rpIds) {
     const ids = [rpIds].flat();
-    return activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && ids.includes(s.rp_id));
+    return envelope.slots.filter((s) => s.type === 'fido2-prf' && ids.includes(s.rp_id));
   }
 
   // Decrypts the vault for one use, without unlocking it for other pages.
@@ -246,7 +266,7 @@ export class VaultService {
   async #dekFromRecoveryCode(envelope, code) {
     const secret = parseRecoveryCode(code);
     // An SSH backup decrypts to a code of the same form as the recovery code.
-    const slots = activeSlots(envelope).filter((s) => CODE_SLOT_TYPES.includes(s.type));
+    const slots = envelope.slots.filter((s) => CODE_SLOT_TYPES.includes(s.type));
     assert(slots.length > 0, 'This vault has no active recovery code or SSH key backup.');
     for (const slot of slots) {
       try {
@@ -287,8 +307,9 @@ export class VaultService {
     const maxVersion = versions[0]?.version ?? 0;
     const skipped = [];
     for (const v of versions) {
+      let envelope;
       try {
-        const envelope = await this.fetchEnvelope(v.filename);
+        envelope = await this.fetchEnvelope(v.filename);
         if (envelope.vault_id !== vaultId) {
           log.error('foreign vault file in storage, skipping', { filename: v.filename });
           continue;
@@ -299,10 +320,16 @@ export class VaultService {
         return { envelope, payload, filename: v.filename, maxVersion };
       } catch (err) {
         if (err instanceof RollbackError || err instanceof BackendError) throw err;
+        // Skipping this one like junk would save the next version with the old
+        // key, giving whatever was revoked its access back.
+        if (err instanceof DecryptionError && (await replacesKey(envelope, dekRaw))) {
+          await store.lock();
+          throw new VaultRekeyedError();
+        }
         this.#skip(skipped, v, err, 'vault version failed verification, skipping');
       }
     }
-    throw new Error('No vault version in the storage could be verified with the unlocked key.');
+    throw new Error('No vault version in the storage could be verified with the unlocked key. Lock the vault and unlock it again.');
   }
 
   // Pulls the newest verified version into the cache.
@@ -315,16 +342,19 @@ export class VaultService {
     return latest;
   }
 
-  // Applies `change({ header, payload })` on top of the newest version and
-  // writes it as the next version. Retries on concurrent writes.
-  async mutate(description, change) {
+  // Applies `change({ header, payload, dekRaw })` on top of the newest version and
+  // writes it as the next version. Retries on concurrent writes. newDek: encrypt
+  // it with a new data key, dekRaw, which `change` must wrap for the slots.
+  async mutate(description, change, { newDek = false } = {}) {
     const session = await store.getSession();
     assert(session, 'vault is locked');
     for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt++) {
       const latest = await this.#latestVerified(session.dekRaw, session.vaultId);
       const header = structuredClone(headerOf(latest.envelope));
       const payload = structuredClone(latest.payload);
-      await change({ header, payload });
+      const dekRaw = newDek ? randomBytes(DEK_BYTES) : session.dekRaw;
+      if (newDek) header.rekey = await makeRekey({ vaultId: header.vault_id, epoch: epochOf(header) + 1, oldDekRaw: session.dekRaw });
+      await change({ header, payload, dekRaw });
 
       // Compare-and-swap: write exactly "newest filename in the storage + 1" (junk
       // included). If anything was written after our read, that name exists and
@@ -337,7 +367,7 @@ export class VaultService {
       payload.version = version;
       payload.saved_at = header.created_at;
       payload.saved_by = this.deviceLabel;
-      const envelope = await sealEnvelope({ header, dekRaw: session.dekRaw, payload });
+      const envelope = await sealEnvelope({ header, dekRaw, payload });
       const filename = filenameForVersion(version);
       log.info(`saving "${description}"`, { attempt, version });
       try {
@@ -350,7 +380,7 @@ export class VaultService {
         throw err;
       }
       await this.#remember(envelope, filename);
-      await store.touchSession();
+      await store.touchSession({ dekRaw });
       return { envelope, payload };
     }
     throw new Error(`Could not save after ${MAX_SAVE_ATTEMPTS} attempts because other devices kept writing. Try again.`);
@@ -382,18 +412,19 @@ export class VaultService {
       onTouch?.(key.label);
       key.prfOutput = (await this.evaluatePrf([{ ...base, id: 'pending' }])).output;
     }
-    return makeSlot({ vaultId, base, secret: key.prfOutput, dekRaw });
+    const slot = await makeSlot({ vaultId, base, secret: key.prfOutput, dekRaw });
+    return { slot, publicKey: await slotPublicKey(slot, key.prfOutput) };
   }
 
   async addSecurityKeySlot(key) {
     const session = await store.getSession();
     assert(session, 'vault is locked');
-    const slot = await this.#keySlot(session.vaultId, session.dekRaw, key);
+    const { slot, publicKey } = await this.#keySlot(session.vaultId, session.dekRaw, key);
     const saved = await this.mutate(`add key ${slot.label}`, ({ header, payload }) => {
-      const active = activeSlots(header);
-      assert(!active.some((s) => s.credential_id === slot.credential_id), 'This security key is already enrolled for this vault.');
-      assert(header.slots.length < MAX_SLOTS, `A vault holds at most ${MAX_SLOTS} keys, revoked ones included. Create a new vault to start over.`);
+      assert(!header.slots.some((s) => s.credential_id === slot.credential_id), 'This security key is already enrolled for this vault.');
+      assert(header.slots.length < MAX_SLOTS, `A vault holds at most ${MAX_SLOTS} keys. Revoke one first.`);
       header.slots.push(slot);
+      rememberPublicKey(payload, slot, publicKey);
       rememberModel(payload, slot, key);
     });
     forgetSecret(key);
@@ -412,10 +443,12 @@ export class VaultService {
     const { bytes, code } = newRecoveryCode();
     const age = await ageEncryptToSsh(utf8(`${code}\n`), key);
     const slot = await makeSlot({ vaultId: session.vaultId, base: { type: 'ssh-age', label: name, ssh_key: key.key, age }, secret: bytes, dekRaw: session.dekRaw });
-    const saved = await this.mutate(`add SSH key backup ${name}`, ({ header }) => {
-      assert(!activeSlots(header).some((s) => s.ssh_key === key.key), 'This SSH key already backs up the vault.');
-      assert(header.slots.length < MAX_SLOTS, `A vault holds at most ${MAX_SLOTS} keys, revoked ones included. Create a new vault to start over.`);
+    const publicKey = await slotPublicKey(slot, bytes);
+    const saved = await this.mutate(`add SSH key backup ${name}`, ({ header, payload }) => {
+      assert(!header.slots.some((s) => s.ssh_key === key.key), 'This SSH key already backs up the vault.');
+      assert(header.slots.length < MAX_SLOTS, `A vault holds at most ${MAX_SLOTS} keys. Revoke one first.`);
       header.slots.push(slot);
+      rememberPublicKey(payload, slot, publicKey);
     });
     return { ...saved, slot };
   }
@@ -429,25 +462,57 @@ export class VaultService {
     });
   }
 
-  async replaceRecoveryCode(newCodeBytes) {
-    const session = await store.getSession();
-    assert(session, 'vault is locked');
-    const slot = await makeSlot({ vaultId: session.vaultId, base: { type: 'recovery-code', label: 'Recovery code' }, secret: newCodeBytes, dekRaw: session.dekRaw });
-    return this.mutate('replace recovery code', ({ header }) => {
-      for (const s of header.slots) {
-        if (s.type === 'recovery-code' && !header.revoked_slot_ids.includes(s.id)) header.revoked_slot_ids.push(s.id);
-      }
-      header.slots.push(slot);
-    });
+  // Both revoke by replacing the data key and wrapping the new one for every
+  // other slot, which takes no touch and no code.
+  async replaceRecoveryCode(recoveryCodeBytes) {
+    return this.#replaceDek('replace recovery code', (s) => s.type !== 'recovery-code', recoveryCodeBytes);
   }
 
   async revokeSlot(slotId) {
-    return this.mutate(`revoke slot ${slotId}`, ({ header }) => {
-      assert(header.slots.some((s) => s.id === slotId), 'unknown slot');
-      if (!header.revoked_slot_ids.includes(slotId)) header.revoked_slot_ids.push(slotId);
-      const remaining = header.slots.filter((s) => !header.revoked_slot_ids.includes(s.id));
-      assert(remaining.some((s) => s.type === 'fido2-prf'), 'Refusing to revoke the last security key.');
-    });
+    return this.#replaceDek(`revoke slot ${slotId}`, (s) => s.id !== slotId);
+  }
+
+  async #replaceDek(description, keep, recoveryCodeBytes) {
+    return this.mutate(description, async ({ header, payload, dekRaw }) => {
+      const vaultId = header.vault_id;
+      const staying = header.slots.filter(keep);
+      assert(staying.length < header.slots.length, 'That key is no longer in the vault.');
+      const next = [];
+      for (const slot of staying) {
+        const publicKey = payload.slot_keys?.[slot.id];
+        assert(publicKey, `“${slot.label}” has no public key on record, so the vault key cannot be replaced.`);
+        next.push({ slot: await resealSlot({ vaultId, slot, publicKey, dekRaw }), publicKey });
+      }
+      if (recoveryCodeBytes) next.push(await this.#recoverySlot(vaultId, dekRaw, recoveryCodeBytes));
+      assert(next.some(({ slot }) => slot.type === 'fido2-prf'), 'Refusing to revoke the last security key.');
+      assert(next.some(({ slot }) => slot.type === 'recovery-code'), 'The vault would be left without a recovery code.');
+
+      header.slots = next.map(({ slot }) => slot);
+      payload.slot_keys = Object.fromEntries(next.map(({ slot, publicKey }) => [slot.id, publicKey]));
+      payload.key_models = Object.fromEntries(Object.entries(payload.key_models ?? {}).filter(([id]) => id in payload.slot_keys));
+    }, { newDek: true });
+  }
+
+  async #recoverySlot(vaultId, dekRaw, secret) {
+    const slot = await makeSlot({ vaultId, base: { type: 'recovery-code', label: 'Recovery code' }, secret, dekRaw });
+    return { slot, publicKey: await slotPublicKey(slot, secret) };
+  }
+
+  // Stored versions older than the current one. They still open with whatever
+  // was revoked since.
+  async olderVersions() {
+    const { envelope } = await this.current();
+    return (await this.listVersions()).filter((v) => v.version < envelope.version);
+  }
+
+  // Only for storage that lets this browser delete (backend.remove).
+  async deleteOlderVersions() {
+    assert(this.backend.remove, `${this.backend.name} does not let Touchcode delete files.`);
+    const { envelope } = await this.refresh();
+    const older = (await this.listVersions()).filter((v) => v.version < envelope.version);
+    await this.backend.remove(older.map((v) => v.filename));
+    log.info('deleted older versions', { count: older.length, kept: envelope.version });
+    return older.length;
   }
 
   // ---- creation ----
@@ -463,20 +528,22 @@ export class VaultService {
 
     const vaultId = toBase64Url(randomBytes(16));
     const dekRaw = randomBytes(DEK_BYTES);
-    const keySlots = [];
-    for (const key of keys) keySlots.push(await this.#keySlot(vaultId, dekRaw, key, onTouch));
-    const recoverySlot = await makeSlot({ vaultId, base: { type: 'recovery-code', label: 'Recovery code' }, secret: recoveryCodeBytes, dekRaw });
+    const made = [];
+    for (const key of keys) made.push(await this.#keySlot(vaultId, dekRaw, key, onTouch));
+    made.push(await this.#recoverySlot(vaultId, dekRaw, recoveryCodeBytes));
+    const slots = made.map(({ slot }) => slot);
 
     const now = new Date().toISOString();
-    const header = { format: FORMAT, format_version: FORMAT_VERSION, vault_id: vaultId, version: 1, created_at: now, slots: [...keySlots, recoverySlot], revoked_slot_ids: [] };
+    const header = { format: FORMAT, format_version: FORMAT_VERSION, vault_id: vaultId, version: 1, created_at: now, slots };
     const payload = { vault_id: vaultId, version: 1, saved_at: now, saved_by: this.deviceLabel, entries: [] };
-    keys.forEach((key, i) => rememberModel(payload, keySlots[i], key));
+    for (const { slot, publicKey } of made) rememberPublicKey(payload, slot, publicKey);
+    keys.forEach((key, i) => rememberModel(payload, slots[i], key));
     const envelope = await sealEnvelope({ header, dekRaw, payload });
     const filename = filenameForVersion(1);
     await this.backend.createFinal(filename, serializeEnvelope(envelope));
     keys.forEach(forgetSecret);
-    log.info('vault created', { vaultId, keys: keySlots.length });
-    await store.startSession({ dekRaw, vaultId, slotId: keySlots[0].id });
+    log.info('vault created', { vaultId, keys: keys.length });
+    await store.startSession({ dekRaw, vaultId, slotId: slots[0].id });
     await this.#remember(envelope, filename);
     return { envelope, payload };
   }
@@ -496,10 +563,35 @@ export class VaultService {
     if (envelope.version < highest) {
       throw new Error(`This storage already had version ${highest} of that vault, so version ${envelope.version} would look like a rollback. Unlock the current vault and import the file to merge its codes instead.`);
     }
+    if (epochOf(envelope) < (await store.getHighestEpoch(this.backend.id, envelope.vault_id))) {
+      throw new Error('This storage already had a version of that vault from after a key was revoked or the recovery code was replaced, and the file is from before. Unlock the current vault and import the file to merge its codes instead.');
+    }
     const filename = filenameForVersion(envelope.version);
     await this.backend.createFinal(filename, serializeEnvelope(envelope));
     log.info('stored imported vault file', { backend: this.backend.id, version: envelope.version });
     return filename;
+  }
+
+  // Returns { payload }, with { dekRaw, slot } too if the session's key did not
+  // open the file.
+  async #openImported(envelope, session, { recoveryCode, rpIds }) {
+    const sameVault = envelope.vault_id === session.vaultId;
+    if (sameVault) {
+      try {
+        return { payload: await openEnvelope(envelope, session.dekRaw) };
+      } catch (err) {
+        if (!(err instanceof DecryptionError)) throw err;
+      }
+    }
+    let found;
+    if (recoveryCode) {
+      found = await this.#dekFromRecoveryCode(envelope, recoveryCode);
+    } else if (rpIds && this.usableKeySlots(envelope, rpIds).length > 0) {
+      found = await this.#dekFromKey(envelope, rpIds);
+    } else {
+      throw new ForeignVaultError(sameVault);
+    }
+    return { payload: await openEnvelope(envelope, found.dekRaw), dekRaw: found.dekRaw, slot: found.slot };
   }
 
   // Imports a whole encrypted vault file:
@@ -507,7 +599,8 @@ export class VaultService {
   //     as is (verified first when unlocked; if not, a forged file is skipped
   //     on read like any junk version);
   //   - same vault, older: its codes missing here are added as a new version;
-  //   - another vault: likewise, once its key or `recoveryCode` opens it.
+  //   - another vault, or this one under another data key: likewise, once its
+  //     key or `recoveryCode` opens it.
   // Merging needs the stored vault unlocked.
   // Returns { result: 'stored' | 'merged' | 'unchanged', added, vaultId, version }.
   async importEnvelope(envelope, { recoveryCode, rpIds } = {}) {
@@ -516,31 +609,25 @@ export class VaultService {
     const newest = versions[0]?.version ?? 0;
     const storedVaultId = versions.length === 0 ? null : session?.vaultId ?? (await this.loadForUnlock()).envelope.vault_id;
     const sameVault = storedVaultId === envelope.vault_id;
-    if (storedVaultId === null || (sameVault && envelope.version > newest)) {
-      if (session && sameVault) await openEnvelope(envelope, session.dekRaw);
+    const outdatedKey = epochOf(envelope) < (await store.getHighestEpoch(this.backend.id, envelope.vault_id));
+    if (storedVaultId === null || (sameVault && envelope.version > newest && !outdatedKey)) {
+      const opened = session && sameVault ? await this.#openImported(envelope, session, { recoveryCode, rpIds }) : null;
       await this.#storeAsIs(envelope);
-      if (session && sameVault) await this.refresh();
+      if (opened) {
+        if (opened.slot) await store.startSession({ dekRaw: opened.dekRaw, vaultId: envelope.vault_id, slotId: opened.slot.id });
+        await this.refresh();
+      }
       return { result: 'stored', added: 0, vaultId: envelope.vault_id, version: envelope.version };
     }
     if (!session) {
       throw new Error(
         sameVault
-          ? `This storage already holds this vault at version ${newest}, which is not older than the file's version ${envelope.version}.`
+          ? `This storage already holds this vault at version ${newest}. Unlock it first, then import the file (version ${envelope.version}) to merge its codes.`
           : 'This storage already holds a different vault. Unlock it first, then import the file to merge its codes.',
       );
     }
 
-    let imported;
-    if (sameVault) {
-      imported = await openEnvelope(envelope, session.dekRaw);
-    } else if (recoveryCode) {
-      imported = await openEnvelope(envelope, (await this.#dekFromRecoveryCode(envelope, recoveryCode)).dekRaw);
-    } else if (rpIds && this.usableKeySlots(envelope, rpIds).length > 0) {
-      imported = await openEnvelope(envelope, (await this.#dekFromKey(envelope, rpIds)).dekRaw);
-    } else {
-      throw new ForeignVaultError();
-    }
-
+    const { payload: imported } = await this.#openImported(envelope, session, { recoveryCode, rpIds });
     const unchanged = { result: 'unchanged', added: 0, vaultId: session.vaultId, version: newest };
     if (missingEntries((await this.refresh()).payload, imported).length === 0) return unchanged;
     let added = [];

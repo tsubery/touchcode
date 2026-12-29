@@ -19,7 +19,7 @@ import { homefolder } from '../src/providers/homefolder/index.js';
 import { local, LOCAL_KEEP_VERSIONS } from '../src/providers/local.js';
 import { PROVIDERS, getProvider } from '../src/providers/index.js';
 import { BackendConflictError } from '../src/providers/errors.js';
-import { VaultService, RollbackError, UnreadableVersionError, ForeignVaultError, parseVaultFile, exportFilename } from '../src/lib/vault-service.js';
+import { VaultService, RollbackError, UnreadableVersionError, ForeignVaultError, VaultRekeyedError, parseVaultFile, exportFilename } from '../src/lib/vault-service.js';
 import * as store from '../src/lib/store.js';
 import { parseAuthenticatorExport } from '../src/lib/importers/index.js';
 import { FakeHomefolder, fakeExt } from './fake-homefolder.mjs';
@@ -87,7 +87,7 @@ async function sampleVault() {
   const dekRaw = new Uint8Array(nodeRandom(32));
   const recovery = fmt.newRecoveryCode();
   const slot = await fmt.makeSlot({ vaultId, base: { type: 'recovery-code', label: 'Recovery code' }, secret: recovery.bytes, dekRaw });
-  const header = { format: fmt.FORMAT, format_version: 1, vault_id: vaultId, version: 1, created_at: new Date().toISOString(), slots: [slot], revoked_slot_ids: [] };
+  const header = { format: fmt.FORMAT, format_version: 1, vault_id: vaultId, version: 1, created_at: new Date().toISOString(), slots: [slot] };
   const payload = { vault_id: vaultId, version: 1, entries: [newEntry({ issuer: 'X', account: 'a', secret: 'JBSWY3DPEHPK3PXP', domains: ['x.com'] })] };
   const envelope = await fmt.sealEnvelope({ header, dekRaw, payload });
   return { vaultId, dekRaw, recovery, slot, envelope };
@@ -275,7 +275,163 @@ test('second key and revocation', async () => {
   await vault.revokeSlot(keySlots[0].id);
   await assert.rejects(vault.revokeSlot(keySlots[1].id), /last security key/);
   const { envelope: env2 } = await vault.replaceRecoveryCode(fmt.newRecoveryCode().bytes);
-  assert.equal(fmt.activeSlots(env2).filter((s) => s.type === 'recovery-code').length, 1);
+  assert.equal(env2.slots.filter((s) => s.type === 'recovery-code').length, 1);
+});
+
+// ---------------------------------------------------------------- revocation
+
+const SSH_KEY = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGRB0ZoV2r9QOJ1pbbSBCz2X0mVmJx1oLCCv2RdnzvUm';
+const slotNamed = (envelope, label) => envelope.slots.find((s) => s.label === label);
+const labels = (envelope) => envelope.slots.map((s) => s.label);
+
+test('revoking a key locks it out for good, while a key in a safe, the recovery code and SSH backups keep working untouched', async () => {
+  const { vault, enroll, only, evaluatePrf } = setup();
+  const recovery = fmt.newRecoveryCode();
+  const [daily, safe, lost] = [enroll('Daily'), enroll('Safe'), enroll('Lost')];
+  await vault.createVault({ keys: [daily, safe, lost], recoveryCodeBytes: recovery.bytes });
+  await vault.addSshKeySlot(SSH_KEY, 'Laptop');
+  const before = (await vault.current()).envelope;
+  const lostSlot = slotNamed(before, 'Lost');
+  const lostSecret = (await evaluatePrf([lostSlot])).output;
+  const oldDek = await fmt.unwrapDek({ vaultId: before.vault_id, slot: lostSlot, secret: lostSecret });
+
+  vault.evaluatePrf = () => assert.fail('revoking must not ask for a touch');
+  await vault.revokeSlot(lostSlot.id);
+  await vault.mutate('later', ({ payload }) => payload.entries.push(entry('Later')));
+  vault.evaluatePrf = evaluatePrf;
+
+  // What the thief can do with the raw file, ignoring every check Touchcode makes.
+  const { envelope } = await vault.current();
+  assert.deepEqual(labels(envelope), ['Daily', 'Safe', 'Recovery code', 'Laptop']);
+  await assert.rejects(fmt.openEnvelope(envelope, oldDek), /Authentication failed/);
+  for (const slot of envelope.slots) {
+    await assert.rejects(fmt.unwrapDek({ vaultId: envelope.vault_id, slot, secret: lostSecret }), /Authentication failed/);
+    await assert.rejects(fmt.unwrapDek({ vaultId: envelope.vault_id, slot: { ...lostSlot, wrap: slot.wrap }, secret: lostSecret }), /Authentication failed/);
+  }
+
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  only(lost);
+  await assert.rejects(vault.openWithSecurityKey(loaded, RP_ID), { name: 'NotAllowedError' });
+  for (const key of [daily, safe]) {
+    only(key);
+    assert.equal((await vault.openWithSecurityKey(loaded, RP_ID)).entries[0].issuer, 'Later');
+  }
+  assert.equal((await vault.openWithRecoveryCode(loaded, recovery.code)).entries[0].issuer, 'Later');
+
+  // Again, now that every slot is sealed to its public key.
+  only(daily);
+  await vault.unlockWithSecurityKey(loaded, RP_ID);
+  await vault.revokeSlot(slotNamed(loaded.envelope, 'Daily').id);
+  await store.lock();
+  only(safe);
+  assert.equal((await vault.openWithSecurityKey(await vault.loadForUnlock(), RP_ID)).entries.length, 1);
+});
+
+test('replacing the recovery code locks the old one out and keeps the rest', async () => {
+  const { vault, enroll } = setup();
+  const [first, second] = [fmt.newRecoveryCode(), fmt.newRecoveryCode()];
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: first.bytes });
+  const old = (await vault.current()).envelope;
+  const oldDek = await fmt.unwrapDek({ vaultId: old.vault_id, slot: slotNamed(old, 'Recovery code'), secret: first.bytes });
+  const { envelope } = await vault.replaceRecoveryCode(second.bytes);
+  await assert.rejects(fmt.openEnvelope(envelope, oldDek), /Authentication failed/);
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  await assert.rejects(vault.openWithRecoveryCode(loaded, first.code), /does not match/);
+  await vault.openWithRecoveryCode(loaded, second.code);
+  await vault.openWithSecurityKey(loaded, RP_ID);
+});
+
+test('slot public keys stay inside the encrypted vault', async () => {
+  const { vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll('A'), enroll('B')], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const { envelope, payload } = await vault.revokeSlot(slotNamed((await vault.current()).envelope, 'B').id);
+  const file = JSON.stringify(envelope);
+  assert.equal(Object.keys(payload.slot_keys).length, 2, 'the revoked key is forgotten');
+  assert.ok(Object.values(payload.slot_keys).every((k) => !file.includes(k)));
+});
+
+// Runs fn as another browser: its own storage.local and session, same cloud folder.
+async function inBrowser(browser, fn) {
+  const mine = ext();
+  setExtForTests(browser);
+  try {
+    return await fn();
+  } finally {
+    setExtForTests(mine);
+  }
+}
+
+test('a browser left unlocked during a revocation locks instead of saving over it with the old key', async () => {
+  const { vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll('A'), enroll('B')], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const other = fakeExt();
+  await inBrowser(other, async () => vault.unlockWithSecurityKey(await vault.loadForUnlock(), RP_ID));
+  await vault.revokeSlot(slotNamed((await vault.current()).envelope, 'B').id);
+
+  await inBrowser(other, async () => {
+    await assert.rejects(vault.mutate('add', ({ payload }) => payload.entries.push(entry('X'))), VaultRekeyedError);
+    assert.equal(await store.getSession(), null);
+    await vault.unlockWithSecurityKey(await vault.loadForUnlock(), RP_ID);
+    await vault.mutate('add', ({ payload }) => payload.entries.push(entry('X')));
+  });
+  const { envelope, payload } = await vault.refresh();
+  assert.deepEqual([envelope.version, labels(envelope), payload.entries.length], [3, ['A', 'Recovery code'], 1]);
+});
+
+test('versions written with a replaced vault key are ignored, by unlocked and locked browsers', async () => {
+  const { vault, enroll, backend } = setup();
+  await vault.createVault({ keys: [enroll('A'), enroll('B')], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const { envelope: old, session: { dekRaw: oldDek }, payload } = await vault.current();
+  await vault.revokeSlot(slotNamed(old, 'B').id);
+  const stale = await fmt.sealEnvelope({ header: { ...fmt.headerOf(old), version: 3 }, dekRaw: oldDek, payload: { ...payload, version: 3 } });
+  await backend.createFinal(fmt.filenameForVersion(3), fmt.serializeEnvelope(stale));
+
+  assert.equal((await vault.refresh()).envelope.version, 2);
+  await store.lock();
+  const loaded = await vault.loadForUnlock();
+  assert.equal(loaded.envelope.version, 2);
+  await vault.unlockWithSecurityKey(loaded, RP_ID);
+  assert.equal((await vault.mutate('next', () => {})).envelope.version, 4);
+});
+
+test('importing files saved before or after a revocation', async () => {
+  const { vault, localVault, enroll } = setup();
+  const recovery = fmt.newRecoveryCode();
+  await vault.createVault({ keys: [enroll('A'), enroll('B')], recoveryCodeBytes: recovery.bytes });
+  await vault.mutate('add', ({ payload }) => payload.entries.push(entry('Old')));
+  const before = parseVaultFile((await vault.exportFile()).bytes);
+  await vault.mutate('swap', ({ payload }) => {
+    payload.entries = [entry('New', SECRET2)];
+  });
+  await vault.revokeSlot(slotNamed(before, 'B').id);
+  await assert.rejects(vault.importEnvelope(before), (err) => err instanceof ForeignVaultError && /before or after a key was revoked/.test(err.message));
+  assert.equal((await vault.importEnvelope(before, { rpIds: RP_ID })).added, 1);
+  const after = parseVaultFile((await vault.exportFile()).bytes);
+
+  // Another storage that still has, and has unlocked, the older copy.
+  await store.lock();
+  await localVault.importEnvelope(before);
+  await localVault.unlockWithRecoveryCode(await localVault.loadForUnlock(), recovery.code);
+  assert.equal((await localVault.importEnvelope(after, { recoveryCode: recovery.code })).result, 'stored');
+  assert.equal((await localVault.current()).payload.entries.length, 2, 'the session moved on to the new vault key');
+
+  await store.lock();
+  await fakeRemoveLocal('tc.local.files');
+  await fakeRemoveLocal('tc.highestSeen');
+  await assert.rejects(localVault.importEnvelope(before), /the file is from before/);
+});
+
+test('older versions can be deleted from browser storage, but not from Homefolder', async () => {
+  const { vault, localVault, enroll } = setup();
+  await localVault.createVault({ keys: [enroll('A'), enroll('B')], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await localVault.revokeSlot(slotNamed((await localVault.current()).envelope, 'B').id);
+  assert.equal((await localVault.olderVersions()).length, 1);
+  assert.equal(await localVault.deleteOlderVersions(), 1);
+  assert.deepEqual((await localVault.listVersions()).map((v) => v.version), [2]);
+  await localVault.refresh();
+  await assert.rejects(vault.deleteOlderVersions(), /does not let Touchcode delete/);
 });
 
 test('an unknown token is refused with a readable 401', async () => {
@@ -396,7 +552,7 @@ test('several keys at creation, each unlocks; names are shown and renamable', as
   // The same physical key cannot be added twice.
   await assert.rejects(vault.addSecurityKeySlot({ ...blue, label: 'Again' }), /already enrolled/);
   const third = await vault.addSecurityKeySlot(enroll('Third'));
-  assert.equal(fmt.activeSlots(third.envelope).filter((s) => s.type === 'fido2-prf').length, 3);
+  assert.equal(third.envelope.slots.filter((s) => s.type === 'fido2-prf').length, 3);
 });
 
 // ---------------------------------------------------------------- export / import

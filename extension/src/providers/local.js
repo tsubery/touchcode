@@ -57,6 +57,14 @@ class LocalBackend {
       log.info('stored file in browser storage', { filename, bytes: bytes.length, kept: Object.keys(files).length });
     });
   }
+
+  async remove(filenames) {
+    await withLock(async () => {
+      const files = await this.#files();
+      for (const name of filenames) delete files[name];
+      await ext().storage.local.set({ [KEY]: files });
+    });
+  }
 }
 
 export const local = {

@@ -71,12 +71,12 @@ npm run build && GECKODRIVER=/path/to/geckodriver node tests/e2e/firefox.mjs
 
 ### Releases
 
-Bump `version` in `extension/package.json`, commit, then push a matching tag: `git tag v0.2.0 && git push origin v0.2.0`. The release workflow (`.github/workflows/release.yml`) runs every CI job and checks that the tag matches the version. Then it publishes a GitHub release with build provenance attestations and `SHA256SUMS` for:
+Bump `version` in `extension/package.json`, commit, then push a matching tag: `git tag v<version> && git push origin v<version>`. The release workflow (`.github/workflows/release.yml`) runs every CI job and checks that the tag matches the version. Then it publishes a GitHub release with build provenance attestations and `SHA256SUMS` for:
 
 - `touchcode-<version>.crx`: the Chrome extension, signed by `scripts/crx.mjs` (no dependencies; its output matches Chromium's own packer byte for byte). The signing key comes from the `CHROME_CRX_KEY` repository secret. It must match `chrome-public-key.txt`, because Chrome takes the extension ID from the signing key; the release fails if it doesn't.
 - `touchcode-<version>.xpi`: the Firefox extension, signed by addons.mozilla.org (unlisted) when the `AMO_API_KEY` and `AMO_API_SECRET` secrets hold AMO API credentials. Without them it is published unsigned, as `touchcode-<version>-unsigned.xpi`.
 
-A tag with a hyphen, such as `v0.2.0-beta.1`, makes a prerelease. `node scripts/crx.mjs keygen <private-key.pem>` makes a new Chrome signing key and replaces `chrome-public-key.txt`, which changes the extension ID.
+A tag with a hyphen, such as `v<version>-beta.1`, makes a prerelease. `node scripts/crx.mjs keygen <private-key.pem>` makes a new Chrome signing key and replaces `chrome-public-key.txt`, which changes the extension ID.
 
 ## Install
 
@@ -86,7 +86,7 @@ Get the packed extension from the repository's Releases page, or build it yourse
   - **On Linux,** open `chrome://extensions`, turn on Developer mode and drag the `.crx` onto the page.
   - **On Windows and macOS,** Chrome installs extensions from outside the Chrome Web Store only through enterprise policy. Instead, extract the `.crx` with `unzip` (it warns about the signed header at the start, which is expected), or use `extension/dist/chrome` from a build. Then turn on Developer mode, choose "Load unpacked" and pick that folder.
   - The manifest pins the ID, so it is the same in every install: `jenfdmmcojbdcmfeenjdibkfnhfdfmdj`. That keeps the sign-in redirect stable, and lets keys enrolled under the extension ID work in every Chrome. `npm run build` prints it again. `chrome-public-key.txt` defines it, so keep that file.
-- **Firefox (128+):** open the signed `.xpi` in Firefox to install it. An unsigned `.xpi` or a build loads only as a temporary add-on: open `about:debugging`, then "This Firefox", then "Load Temporary Add-on", and pick the `.xpi` or `extension/dist/firefox/manifest.json`. Firefox gives each install a random `moz-extension://<uuid>` address.
+- **Firefox (130+):** open the signed `.xpi` in Firefox to install it. An unsigned `.xpi` or a build loads only as a temporary add-on: open `about:debugging`, then "This Firefox", then "Load Temporary Add-on", and pick the `.xpi` or `extension/dist/firefox/manifest.json`. Firefox gives each install a random `moz-extension://<uuid>` address.
 
 ## First run
 
@@ -116,11 +116,15 @@ After connecting, the extension offers to copy your vault there. **Stop using Ho
 
 **On another browser:** connect the same provider (or import an exported file), then unlock with your key. Keys are registered under a shared name, `touchcode.invalid`, that Chrome, Edge and Firefox 150 or newer all accept, so one enrollment works in all of them.
 
-A key marked ⚠ in the Keys table works in one browser only: it was enrolled by an earlier version or by Firefox before 150, under that browser's own ID. Open the vault in a browser where that key works and press **Use in other browsers** next to it. Touch the key twice and it then works everywhere else too. The ⚠ entry stays, since Touchcode can't tell for sure that you touched the same key; revoke it if you like.
+A key marked ⚠ in the Keys table works in one browser only: it was enrolled by Firefox before 150, or without site access to `touchcode.invalid`, under that browser's own ID. Open the vault in a browser where that key works and press **Use in other browsers** next to it. Touch the key twice and it then works everywhere else too. The ⚠ entry stays, since Touchcode can't tell for sure that you touched the same key; revoke it if you like.
 
 Otherwise, a browser that can't use any of the vault's keys (Firefox before 150, or Chrome with Touchcode's site access withheld) needs the recovery code or an SSH key backup once, then **Add security key**.
 
 Unlocking first is unavoidable: adding a key means encrypting the vault's data key for the new key, and only an unlocked vault has the data key. That is also what stops someone who can write to your storage from adding their own key.
+
+**Revoking a key:** press **Revoke** next to it under **Keys**. The vault gets a new data key, which the revoked key can't open. Your other keys, the recovery code and SSH key backups keep working, and you don't need them at hand: a backup key can stay in the safe. **Replace recovery code** works the same way.
+
+Older versions and exported files still open with the revoked key. In browser storage, Touchcode offers to delete the older versions. At a cloud provider, delete them yourself: Touchcode names the folder and files, but its token can't delete anything. In Homefolder the files are also Final, which no token can delete.
 
 ### SSH key backup
 
@@ -144,8 +148,8 @@ Press **Bulk import** and pick the export file. Supported: LastPass Authenticato
 | An old version is served to hide newer ones | Detected: each browser refuses versions older than the newest it has verified in that location. |
 | Homefolder token stolen | It works from anywhere until you revoke it in Homefolder, but only for `list`, `read` and `create` on the vault folder: the thief gets ciphertext and can add junk files, which are skipped. Existing versions can't be changed or deleted. |
 | Lookalike phishing site | No Fill offered, and the fill script re-checks the page's hostname before typing. |
-| Lost security key | Unlock with another key or the recovery code, then revoke the lost key's slot. Delete old versions and exported files if needed (see VAULT-FORMAT rule 4). |
-| Exported file stolen | Ciphertext only. It opens with the vault's keys, recovery code or SSH key backups as of the export, including slots revoked later. |
+| Lost security key | Unlock with another key or the recovery code, then revoke the lost key. It can't open anything saved from then on. Delete old versions and exported files, which it still opens (see VAULT-FORMAT rule 4). |
+| Exported file stolen | Ciphertext only. It opens with the vault's keys, recovery code or SSH key backups as of the export, including those revoked later. |
 | SSH private key stolen | Opens the vault, like the recovery code: revoke that SSH key backup. Only one key's backup is affected. |
 | Malware on the computer | **Not covered, but limited.** Malware that controls your browser or account can wait for you to unlock. Touches and site-only decryption narrow what it gets: see [Malware: what the touch limits](#malware-what-the-touch-limits). |
 
@@ -165,7 +169,8 @@ What this does not cover:
 
 ### Known limitations
 
-- **Revocation is forward-only.** A revoked slot can still open versions, and exports, written before the revocation.
+- **Revocation is forward-only.** A revoked key or recovery code can still open versions, and exports, written before the revocation. If someone may have had both, also reset the two-factor codes at your important sites.
+- **A revoked key plus write access to your storage is still a risk.** Someone with both could read an old version and use what is in it to plant a forged newer one, which your browsers would accept. If the storage token or account may have leaked as well, revoke that too, and move to a new vault.
 - **Key names are visible to the provider.** They are in the authenticated but unencrypted header, so the unlock screen can show them.
 - **Browser storage is per profile.** Removing the extension deletes a vault stored only in the browser. Export it, or connect a provider.
 - **Copied codes stay on the clipboard.** Extensions can't reliably clear it after the codes window closes, so prefer Fill.

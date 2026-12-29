@@ -97,14 +97,14 @@ const manifests = {
   chrome: {
     ...common,
     key: chromeKey,
-    minimum_chrome_version: '118',
+    minimum_chrome_version: '133', // X25519 in WebCrypto
     background: { service_worker: 'background.js', type: 'module' },
   },
   firefox: {
     ...common,
     background: { scripts: ['background.js'], type: 'module' },
     browser_specific_settings: {
-      gecko: { id: 'touchcode@tsubery.github.io', strict_min_version: '128.0', data_collection_permissions: { required: ['none'] } },
+      gecko: { id: 'touchcode@tsubery.github.io', strict_min_version: '130.0', data_collection_permissions: { required: ['none'] } },
     },
   },
 };

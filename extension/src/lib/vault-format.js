@@ -1,14 +1,14 @@
 // Vault file format v1. See docs/VAULT-FORMAT.md for the full specification.
 //
 // Envelope (UTF-8 canonical JSON, uploaded as opaque bytes):
-//   { format, format_version, vault_id, version, created_at, slots, revoked_slot_ids, payload: {alg, iv, ct} }
+//   { format, format_version, vault_id, version, created_at, slots, rekey?, payload: {alg, iv, ct} }
 // Everything except `payload` is the header. The header is authenticated as
 // AES-GCM associated data of the payload, so tampering with slots or the
 // version number makes decryption fail.
 import { assert, assertBytes, assertInt, assertOneOf, assertString } from './assert.js';
-import { fromBase64Url, fromUtf8, randomBytes, toBase64Url, utf8 } from './bytes.js';
+import { equalBytes, fromBase64Url, fromUtf8, randomBytes, toBase64Url, utf8 } from './bytes.js';
 import { base32Decode, base32Encode } from './base32.js';
-import { DEK_BYTES, hkdfAesKey, importDek, open, seal } from './crypto.js';
+import { DEK_BYTES, hkdfAesKey, hkdfBytes, importDek, open, seal, x25519Agree, x25519KeyPair } from './crypto.js';
 import { validateEntry } from './otpauth.js';
 import { parseSshPublicKey } from './ssh.js';
 import { AGE_ARMOR_RE } from './age.js';
@@ -74,6 +74,7 @@ export function validateSlot(slot) {
   assert(slot.wrap && typeof slot.wrap === 'object', 'slot.wrap must be an object');
   b64Field(slot.wrap.iv, 'slot.wrap.iv', 12);
   b64Field(slot.wrap.ct, 'slot.wrap.ct', DEK_BYTES + 16);
+  if (slot.wrap.epk !== undefined) b64Field(slot.wrap.epk, 'slot.wrap.epk', 32);
   if (slot.type === 'fido2-prf') {
     assertString(slot.rp_id, 'slot.rp_id', { max: 253 });
     const credId = b64Field(slot.credential_id, 'slot.credential_id');
@@ -94,11 +95,13 @@ export function validateHeader(h) {
   assertInt(h.version, 'version', { min: 1, max: 9_999_999_999 });
   assertString(h.created_at, 'created_at', { max: 40 });
   assert(Array.isArray(h.slots) && h.slots.length >= 1 && h.slots.length <= MAX_SLOTS, 'slots must be 1..32 entries', { count: h.slots?.length });
-  assert(Array.isArray(h.revoked_slot_ids), 'revoked_slot_ids must be an array');
+  if (h.rekey !== undefined) {
+    assertInt(h.rekey?.epoch, 'rekey.epoch', { min: 1 });
+    b64Field(h.rekey.proof, 'rekey.proof', 32);
+  }
   h.slots.forEach(validateSlot);
   const ids = new Set(h.slots.map((s) => s.id));
   assert(ids.size === h.slots.length, 'duplicate slot ids');
-  assert(h.slots.some((s) => !h.revoked_slot_ids.includes(s.id)), 'every slot is revoked; vault would be unopenable');
 }
 
 export function headerOf(envelope) {
@@ -135,7 +138,7 @@ export function parseEnvelope(input) {
   assert(env.payload && env.payload.alg === 'A256GCM', 'payload.alg must be A256GCM');
   b64Field(env.payload.iv, 'payload.iv', 12);
   b64Field(env.payload.ct, 'payload.ct', undefined, MAX_VAULT_FILE_BYTES);
-  log.debug('parsed envelope', { version: env.version, slots: env.slots.length, revoked: env.revoked_slot_ids.length });
+  log.debug('parsed envelope', { version: env.version, slots: env.slots.length });
   return env;
 }
 
@@ -165,10 +168,62 @@ export async function makeSlot({ vaultId, base, secret, dekRaw }) {
   return slot;
 }
 
+// The key pair of a slot, which only its secret can recreate. hkdf_salt goes in,
+// so it must never change while the public key is on record.
+function slotKeyPair(slot, secret) {
+  assertBytes(secret, 'slot secret', 32);
+  return hkdfBytes(secret, fromBase64Url(slot.hkdf_salt), `touchcode-vault/v1/x25519/${slot.type}/${slot.id}`).then(x25519KeyPair);
+}
+
+export async function slotPublicKey(slot, secret) {
+  return toBase64Url((await slotKeyPair(slot, secret)).publicKey);
+}
+
+function sealKek(slot, shared, epk, publicKey) {
+  return hkdfAesKey(shared, fromBase64Url(slot.hkdf_salt), `touchcode-vault/v1/seal/${slot.type}/${slot.id}/${epk}/${publicKey}`);
+}
+
+// Wraps a data key for an existing slot without its secret, to its public key
+// (b64url, from slotPublicKey).
+export async function resealSlot({ vaultId, slot, publicKey, dekRaw }) {
+  assertBytes(dekRaw, 'data key', DEK_BYTES);
+  const ephemeral = await x25519KeyPair();
+  const epk = toBase64Url(ephemeral.publicKey);
+  const kek = await sealKek(slot, await x25519Agree(ephemeral.privateKey, b64Field(publicKey, 'slot public key', 32)), epk, publicKey);
+  const { iv, ct } = await seal(kek, dekRaw, slotAad(vaultId, slot.id));
+  const resealed = { ...slot, wrap: { epk, iv: toBase64Url(iv), ct: toBase64Url(ct) } };
+  validateSlot(resealed);
+  return resealed;
+}
+
+async function slotKek(slot, secret) {
+  if (slot.wrap.epk === undefined) return hkdfAesKey(secret, fromBase64Url(slot.hkdf_salt), kekInfo(slot.type, slot.id));
+  const { privateKey, publicKey } = await slotKeyPair(slot, secret);
+  return sealKek(slot, await x25519Agree(privateKey, fromBase64Url(slot.wrap.epk)), slot.wrap.epk, toBase64Url(publicKey));
+}
+
+// How many times the data key was replaced.
+export function epochOf(envelope) {
+  return envelope.rekey?.epoch ?? 0;
+}
+
+// Shows whoever holds the replaced data key that the vault moved on from it,
+// without telling them anything about the new one.
+export async function makeRekey({ vaultId, epoch, oldDekRaw }) {
+  const proof = await hkdfBytes(oldDekRaw, new Uint8Array(32), `touchcode-vault/v1/rekey/${vaultId}/${epoch}`);
+  return { epoch, proof: toBase64Url(proof) };
+}
+
+export async function replacesKey(envelope, dekRaw) {
+  if (!envelope.rekey) return false;
+  const expected = await makeRekey({ vaultId: envelope.vault_id, epoch: envelope.rekey.epoch, oldDekRaw: dekRaw });
+  return equalBytes(fromBase64Url(envelope.rekey.proof), fromBase64Url(expected.proof));
+}
+
 export async function unwrapDek({ vaultId, slot, secret }) {
   validateSlot(slot);
   assertBytes(secret, 'slot secret', 32);
-  const kek = await hkdfAesKey(secret, fromBase64Url(slot.hkdf_salt), kekInfo(slot.type, slot.id));
+  const kek = await slotKek(slot, secret);
   const dekRaw = await open(kek, fromBase64Url(slot.wrap.iv), fromBase64Url(slot.wrap.ct), slotAad(vaultId, slot.id));
   assertBytes(dekRaw, 'unwrapped data key', DEK_BYTES);
   log.info('unwrapped data key', { slot: slot.id, type: slot.type });
@@ -239,8 +294,4 @@ export function parseRecoveryCode(code) {
   const bytes = base32Decode(code.replace(/[^A-Za-z2-7]/g, ''));
   assertBytes(bytes, 'recovery code', 32);
   return bytes;
-}
-
-export function activeSlots(envelope) {
-  return envelope.slots.filter((s) => !envelope.revoked_slot_ids.includes(s.id));
 }

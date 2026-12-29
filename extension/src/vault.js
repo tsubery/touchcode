@@ -5,7 +5,7 @@ import { loadContext, saveStorage } from './lib/context.js';
 import { $, el, show, setStatus, busy, renderCodeList } from './lib/ui.js';
 import { cloudProviders } from './providers/index.js';
 import { ForeignVaultError, NoVaultError, parseVaultFile, validateKeyName } from './lib/vault-service.js';
-import { activeSlots, newRecoveryCode, parseEnvelope } from './lib/vault-format.js';
+import { filenameForVersion, newRecoveryCode, parseEnvelope } from './lib/vault-format.js';
 import { SHARED_RP_ID, enrollSecurityKey, hasKeyAccess, localRpIds, ownRpId, explainWebauthnError, requestKeyAccess } from './lib/webauthn.js';
 import { displayName, newEntry, normalizeSecret, parseOtpauthUri } from './lib/otpauth.js';
 import { normalizeDomain, suggestDomain } from './lib/domain.js';
@@ -217,7 +217,7 @@ async function renderVault() {
 
 // One download per SSH backup: its age file holds the code that unlocks.
 async function renderSshBackups(envelope) {
-  const slots = activeSlots(envelope).filter((s) => s.type === 'ssh-age');
+  const slots = envelope.slots.filter((s) => s.type === 'ssh-age');
   show($('#ssh-unlock'), slots.length > 0);
   const rows = await Promise.all(
     slots.map(async (slot) => {
@@ -258,19 +258,17 @@ async function renderUnlocked({ envelope, payload, session }) {
   show($('#keys-access'), !shared);
   const tbody = $('#slots');
   tbody.replaceChildren();
-  const revoked = new Set(envelope.revoked_slot_ids);
   const rows = await Promise.all(
     envelope.slots.map(async (slot) => {
-      const isRevoked = revoked.has(slot.id);
-      const manageable = !isRevoked && slot.type !== 'recovery-code';
+      const manageable = slot.type !== 'recovery-code';
       return el('tr', { dataset: { slotId: slot.id, slotType: slot.type, slotName: slot.label } },
-        el('td', {}, slot.label, isRevoked ? null : oneBrowserWarning(slot), slot.id === session.slotId ? el('span', { class: 'pill' }, 'in use') : null, isRevoked ? el('span', { class: 'pill' }, 'revoked') : null),
+        el('td', {}, slot.label, oneBrowserWarning(slot), slot.id === session.slotId ? el('span', { class: 'pill' }, 'in use') : null),
         el('td', {}, SLOT_TYPE_NAMES[slot.type], slot.type === 'ssh-age' ? el('div', { class: 'small' }, el('code', {}, await fingerprintOf(slot))) : keyModel(payload, slot)),
         el('td', { class: 'small muted' }, slot.created_at.slice(0, 10)),
         el('td', {},
           manageable && canShare(slot, envelope) ? el('button', { class: 'share', title: 'Register this key so other browsers can unlock with it too', onclick: (e) => keyAction(e, () => shareKey(slot)) }, 'Use in other browsers') : null,
           manageable ? el('button', { class: 'rename', onclick: () => busy(null, status, () => renameSlot(slot)) }, 'Rename') : null,
-          manageable ? el('button', { class: 'danger', onclick: () => busy(null, status, () => revokeSlot(slot)) }, 'Revoke') : null,
+          manageable ? el('button', { class: 'danger revoke', onclick: () => busy(null, status, () => revokeSlot(slot)) }, 'Revoke') : null,
         ),
       );
     }),
@@ -345,7 +343,7 @@ function oneBrowserWarning(slot) {
 
 // A key enrolled for this browser's own ID, with no shared copy of the same name yet.
 function canShare(slot, envelope) {
-  return slot.type === 'fido2-prf' && slot.rp_id === ownRpId() && !activeSlots(envelope).some((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID && s.label === slot.label);
+  return slot.type === 'fido2-prf' && slot.rp_id === ownRpId() && !envelope.slots.some((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID && s.label === slot.label);
 }
 
 // Registers the same physical key again under the shared relying party ID, so
@@ -355,7 +353,7 @@ function canShare(slot, envelope) {
 // the same key, and revoking automatically could lock out the key they meant.
 async function shareKey(slot) {
   const { envelope } = await ctx.vault.current();
-  const shared = activeSlots(envelope).filter((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID);
+  const shared = envelope.slots.filter((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID);
   setStatus(status, `Touch “${slot.label}” to register it for other browsers. Most keys need a second touch to add it to the vault.`, 'info');
   const key = await withKey(() => enrollSecurityKey({ label: slot.label, exclude: shared, rpIds: [SHARED_RP_ID] }));
   setUnfinishedKey({ key, done: `“${slot.label}” now works in Chrome, Edge and Firefox 150 or newer, wherever this vault is opened. Its older entry, marked ⚠, still works; revoke it if you like.` });
@@ -371,10 +369,31 @@ async function renameSlot(slot) {
 }
 
 async function revokeSlot(slot) {
-  if (!confirm(`Revoke key “${slot.label}”? It will not open new versions. Older versions and exported files stay readable with it; delete them if the key was lost.`)) return;
-  await ctx.vault.revokeSlot(slot.id);
-  setStatus(status, 'Key revoked.', 'ok');
+  if (!confirm(`Revoke “${slot.label}”? It will no longer open the vault. Everything else that opens it keeps working, and you don’t need it here now.`)) return;
+  const { envelope } = await ctx.vault.revokeSlot(slot.id);
+  setStatus(status, `“${slot.label}” was revoked. ${await offerCleanup(envelope.version)}`, 'ok');
   await renderVault();
+}
+
+async function replaceRecovery() {
+  if (!confirm('Create a new recovery code? The current one will no longer open the vault. Your keys and SSH backups keep working.')) return;
+  const { bytes, code } = newRecoveryCode();
+  const { envelope } = await ctx.vault.replaceRecoveryCode(bytes);
+  $('#new-recovery-code').textContent = code;
+  show($('#new-recovery-box'));
+  setStatus(status, `Recovery code replaced: write down the new one below. ${await offerCleanup(envelope.version)}`, 'ok');
+  await renderVault();
+}
+
+// Versions from before a revocation still open with what was revoked.
+async function offerCleanup(version) {
+  if (!ctx.backend.remove) return `Older vault files and exports still open with it. If it was lost or stolen, delete them yourself, since Touchcode can’t: in ${ctx.provider.name} (${ctx.provider.describe(ctx.config).where}), every file numbered below ${filenameForVersion(version)}.`;
+  const { length } = await ctx.vault.olderVersions();
+  if (length && confirm(`Delete the ${length} older version(s) of the vault kept in this browser? What you just revoked can still open them.`)) {
+    await ctx.vault.deleteOlderVersions();
+    return 'Older versions in this browser were deleted. Exported files from before still open with it.';
+  }
+  return 'Older versions and exported files still open with it.';
 }
 
 // ---------------------------------------------------------------- adding one code
@@ -634,7 +653,7 @@ async function finishKey() {
 async function addKey() {
   const label = validateKeyName($('#newkey-label').value.trim() || `${browserLabel()} key`);
   const { envelope } = await ctx.vault.current();
-  assert(!activeSlots(envelope).some((s) => s.label === label), `A key named “${label}” already exists. Give this one its own name.`);
+  assert(!envelope.slots.some((s) => s.label === label), `A key named “${label}” already exists. Give this one its own name.`);
   const enrolledHere = ctx.vault.usableKeySlots(envelope, localRpIds());
   const key = await withKey(() => enrollSecurityKey({ label, exclude: enrolledHere }));
   $('#newkey-label').value = '';
@@ -648,16 +667,6 @@ async function addSsh() {
   $('#ssh-label').value = '';
   setStatus(status, `Added SSH key backup “${slot.label}” (${await fingerprintOf(slot)}). To test it, lock the vault and follow “Get the code from an SSH key backup”.`, 'ok');
   await renderVault();
-}
-
-async function replaceRecovery() {
-  if (!confirm('Create a new recovery code? The current one will stop opening new versions.')) return;
-  const { bytes, code } = newRecoveryCode();
-  await ctx.vault.replaceRecoveryCode(bytes);
-  $('#new-recovery-code').textContent = code;
-  show($('#new-recovery-box'));
-  await renderVault();
-  show($('#v-unlocked'));
 }
 
 // ---------------------------------------------------------------- export / import
@@ -684,7 +693,7 @@ async function importVault(input) {
     result = await withKey(() => ctx.vault.importEnvelope(envelope, { rpIds: localRpIds() }));
   } catch (err) {
     if (!(err instanceof ForeignVaultError)) throw err;
-    const code = prompt('This file is a different vault. Enter its recovery code to add its codes to this vault:');
+    const code = prompt(`${err.message} Enter that code to add the file’s codes to this vault:`);
     if (!code) return;
     result = await ctx.vault.importEnvelope(envelope, { recoveryCode: code });
   }

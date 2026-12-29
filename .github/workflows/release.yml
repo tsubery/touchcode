@@ -120,9 +120,9 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$XPI_SIGNED" = true ]; then
-            firefox="Firefox 128+ (150+ to share keys with other browsers). Signed by Mozilla: open the file in Firefox to install it."
+            firefox="Firefox 130+ (150+ to share keys with other browsers). Signed by Mozilla: open the file in Firefox to install it."
           else
-            firefox="Firefox 128+ (150+ to share keys with other browsers). **Unsigned**: release Firefox only loads it as a temporary add-on, from \`about:debugging\`."
+            firefox="Firefox 130+ (150+ to share keys with other browsers). **Unsigned**: release Firefox only loads it as a temporary add-on, from \`about:debugging\`."
           fi
           cat > "$RUNNER_TEMP/notes.md" <<NOTES
           ## Packages

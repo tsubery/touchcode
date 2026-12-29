@@ -71,6 +71,7 @@ The saved config sits in `storage.local` under `tc.config`, credentials included
 | `list()` | All filenames in the location. Unrelated files are fine: they're ignored. |
 | `read(filename)` | The file's bytes as a `Uint8Array`, or the parsed JSON object if the API insists on parsing it |
 | `createFinal(filename, bytes)` | Creates the file with exactly these bytes. The filename must be exact. |
+| `remove(filenames)` | Optional: deletes files. With it, Touchcode offers to delete older versions after a revocation. Leave it out for cloud providers unless the access you request includes delete, which a stolen token would then have too. |
 
 `createFinal` rules:
 - **Never overwrite.** If the name exists with **different** bytes, throw `BackendConflictError` (from `src/providers/errors.js`). This is the compare-and-swap that keeps two devices from losing each other's changes. If the API can only overwrite, it needs a conditional create (for example Dropbox `mode: add` with `autorename: false`, or Google Drive checking for the name first and accepting a small race).
