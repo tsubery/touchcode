@@ -79,7 +79,7 @@ const common = {
   manifest_version: 3,
   name: 'Touchcode',
   version: pkg.version,
-  description: 'Rolling codes at a touch: two-factor codes from an end-to-end encrypted vault, unlocked with a FIDO2 fingerprint key. Optional encrypted cloud sync.',
+  description: 'Two-factor codes from an end-to-end encrypted vault, unlocked with a FIDO2 security key. Optional encrypted cloud sync.',
   icons: Object.fromEntries(ICON_SIZES.map((s) => [String(s), `icons/icon-${s}.png`])),
   // No default_popup: the toolbar button opens the codes window (background.js).
   action: { default_title: 'Touchcode: get a code', default_icon: Object.fromEntries(ICON_SIZES.map((s) => [String(s), `icons/icon-${s}.png`])) },

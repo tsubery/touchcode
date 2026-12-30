@@ -7,7 +7,8 @@
 // same version get a conflict; the loser re-reads the latest version and
 // re-applies its change on top, so no change is ever silently lost.
 import { assert, assertBytes, assertString } from './assert.js';
-import { randomBytes, toBase64Url, utf8 } from './bytes.js';
+import { randomBytes, sha256, toBase64Url, utf8 } from './bytes.js';
+import { selectForSite, subdomainChoices } from './domain.js';
 import { DecryptionError, DEK_BYTES } from './crypto.js';
 import { BackendConflictError, BackendError, BackendOfflineError } from '../providers/errors.js';
 import { createLogger } from './log.js';
@@ -61,6 +62,19 @@ export class UnreadableVersionError extends RollbackError {
     this.message = `Vault version ${unreadable.version} is in the storage, but this browser cannot read it (${unreadable.error}). Refusing to fall back to version ${found}, which would lose newer changes. Update Touchcode; the newer version is still stored.`;
     this.unreadable = unreadable;
   }
+}
+
+// A write already succeeded. Retrying it could repeat a revocation or
+// replace a recovery code a second time.
+export class CommittedSaveError extends Error {
+  constructor(version, cause) {
+    super(`Version ${version} was saved, but the local session or cache could not be updated. Unlock again and check the saved version before retrying. ${cause.message}`, { cause });
+    this.name = 'CommittedSaveError';
+  }
+}
+
+async function fingerprint(envelope) {
+  return toBase64Url(await sha256(serializeEnvelope(envelope)));
 }
 
 export class NoVaultError extends Error {
@@ -184,9 +198,13 @@ export class VaultService {
     skipped.push({ version: v.version, error });
   }
 
-  async #remember(envelope, filename) {
-    await store.setCache(this.backend.id, envelope, filename);
-    await store.noteSeen(this.backend.id, envelope.vault_id, envelope.version, epochOf(envelope));
+  async #committed(envelope, filename, options) {
+    try {
+      await store.remember(this.backend.id, envelope, filename, options);
+    } catch (err) {
+      if (options.session) await store.lock(options.session.id, options.session.dekRaw);
+      throw new CommittedSaveError(envelope.version, err);
+    }
   }
 
   // The cached envelope, only if it came from this backend.
@@ -219,7 +237,7 @@ export class VaultService {
         const cache = await this.#cache();
         if (cache) {
           log.warn('offline: using cached encrypted vault', { version: cache.version, cachedAt: cache.cachedAt });
-          return { envelope: parseEnvelope(cache.envelope), filename: cache.filename, source: 'cache' };
+          return { envelope: parseEnvelope(cache.envelope), filename: cache.filename, source: 'cache', cachedAt: cache.cachedAt };
         }
       }
       throw err;
@@ -233,27 +251,42 @@ export class VaultService {
   }
 
   // Decrypts the vault for one use, without unlocking it for other pages.
-  // select: see openEnvelope.
-  async openWithSecurityKey({ envelope, filename }, rpIds, { select } = {}) {
+  // A caller can offer an exact binding during this one use. The key stays
+  // here until the prompt ends and never starts a settings session.
+  async openWithSecurityKey({ envelope, filename, cachedAt }, rpIds, options) {
+    const guard = await store.generation();
     const { dekRaw, slot } = await this.#dekFromKey(envelope, rpIds);
-    return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id, session: false, select });
+    return this.#completeUnlock({ envelope, filename, cachedAt, dekRaw, slotId: slot.id, guard, options });
   }
 
-  async openWithRecoveryCode({ envelope, filename }, code, { select } = {}) {
+  async openWithRecoveryCode({ envelope, filename, cachedAt }, code, options) {
+    const guard = await store.generation();
     const { dekRaw, slot } = await this.#dekFromRecoveryCode(envelope, code);
-    return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id, session: false, select });
+    return this.#completeUnlock({ envelope, filename, cachedAt, dekRaw, slotId: slot.id, guard, options });
   }
 
-  async #completeUnlock({ envelope, filename, dekRaw, slotId, session = true, select }) {
-    let payload;
+  async #completeUnlock({ envelope, filename, cachedAt, dekRaw, slotId, guard, options = {}, unlock = false }) {
     try {
-      payload = await openEnvelope(envelope, dekRaw, { select }); // proves authenticity of this version
+      const { hostname, confirmSubdomain, select = hostname ? selectForSite(hostname) : undefined } = options;
+      const payload = await openEnvelope(envelope, dekRaw, { select });
+      await store.remember(this.backend.id, envelope, filename, {
+        guard, cachedAt, unlock: unlock ? { dekRaw, slotId } : null,
+      });
+      if (hostname && confirmSubdomain && !cachedAt && !payload.withheld) {
+        const choices = subdomainChoices(payload.entries, hostname);
+        if (choices.length) {
+          const id = await confirmSubdomain(choices);
+          if (!id) return payload;
+          const choice = choices.find((c) => c.id === id);
+          assert(choice, 'Choose an account from the suggested list.');
+          const saved = await this.#addSubdomain(envelope, dekRaw, guard, choice);
+          return await openEnvelope(saved, dekRaw, { select });
+        }
+      }
+      return payload;
     } finally {
-      if (!session) dekRaw.fill(0);
+      dekRaw.fill(0);
     }
-    if (session) await store.startSession({ dekRaw, vaultId: envelope.vault_id, slotId });
-    await this.#remember(envelope, filename);
-    return payload;
   }
 
   async #dekFromKey(envelope, rpIds) {
@@ -279,30 +312,33 @@ export class VaultService {
     throw new Error('That code does not match this vault’s recovery code or any SSH key backup.');
   }
 
-  async unlockWithSecurityKey({ envelope, filename }, rpIds) {
+  async unlockWithSecurityKey({ envelope, filename, cachedAt }, rpIds) {
+    const guard = await store.generation();
     const { dekRaw, slot } = await this.#dekFromKey(envelope, rpIds);
-    return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id });
+    return this.#completeUnlock({ envelope, filename, cachedAt, dekRaw, slotId: slot.id, guard, unlock: true });
   }
 
-  async unlockWithRecoveryCode({ envelope, filename }, code) {
+  async unlockWithRecoveryCode({ envelope, filename, cachedAt }, code) {
+    const guard = await store.generation();
     const { dekRaw, slot } = await this.#dekFromRecoveryCode(envelope, code);
-    return this.#completeUnlock({ envelope, filename, dekRaw, slotId: slot.id });
+    return this.#completeUnlock({ envelope, filename, cachedAt, dekRaw, slotId: slot.id, guard, unlock: true });
   }
 
   // Decrypted view of the cached version. Requires an unlocked session.
   async current() {
-    const session = await store.getSession();
+    const session = await store.getSession(this.backend.id);
     assert(session, 'vault is locked');
     const cache = await this.#cache();
     assert(cache, 'no cached vault for this storage; unlock again');
     assert(cache.vaultId === session.vaultId, 'cached vault does not match the unlocked vault');
     const envelope = parseEnvelope(cache.envelope);
     const payload = await openEnvelope(envelope, session.dekRaw);
+    await store.checkSession(session);
     return { envelope, payload, session };
   }
 
   // Newest stored version that authenticates with the session key.
-  async #latestVerified(dekRaw, vaultId) {
+  async #latestVerified({ dekRaw, vaultId, id }) {
     const versions = await this.listVersions();
     const maxVersion = versions[0]?.version ?? 0;
     const skipped = [];
@@ -316,6 +352,7 @@ export class VaultService {
         }
         const payload = await openEnvelope(envelope, dekRaw);
         await this.#checkRollback(envelope, skipped);
+        assert(epochOf(envelope) >= await store.getHighestEpoch(this.backend.id, vaultId), 'vault key was replaced');
         if (v.version !== maxVersion) log.warn('newest files did not authenticate; using older version', { used: v.version, newest: maxVersion });
         return { envelope, payload, filename: v.filename, maxVersion };
       } catch (err) {
@@ -323,7 +360,7 @@ export class VaultService {
         // Skipping this one like junk would save the next version with the old
         // key, giving whatever was revoked its access back.
         if (err instanceof DecryptionError && (await replacesKey(envelope, dekRaw))) {
-          await store.lock();
+          await store.lock(id, dekRaw);
           throw new VaultRekeyedError();
         }
         this.#skip(skipped, v, err, 'vault version failed verification, skipping');
@@ -334,42 +371,77 @@ export class VaultService {
 
   // Pulls the newest verified version into the cache.
   async refresh() {
-    const session = await store.getSession();
+    const session = await store.getSession(this.backend.id);
     assert(session, 'vault is locked');
-    const latest = await this.#latestVerified(session.dekRaw, session.vaultId);
-    await this.#remember(latest.envelope, latest.filename);
+    const latest = await this.#latestVerified(session);
+    await store.remember(this.backend.id, latest.envelope, latest.filename, { session });
     log.info('refreshed vault', { version: latest.envelope.version });
     return latest;
+  }
+
+  async #nextVersion(latest, header, payload, dekRaw) {
+    // Compare-and-swap: write exactly "newest filename in the storage + 1" (junk
+    // included). If anything was written after our read, that name exists and
+    // the create fails with a conflict. Never derive this from locally cached
+    // counters: skipping ahead would let a stale page overwrite newer changes.
+    const version = latest.maxVersion + 1;
+    assert(version > latest.envelope.version, 'next version must be above the base version', { version, base: latest.envelope.version });
+    // Authenticated history lets an import prove that it includes our
+    // exact version, even if the two locations have independent counters.
+    header.ancestors = [await fingerprint(latest.envelope), ...(header.ancestors ?? []).slice(0, 31)];
+    header.version = version;
+    header.created_at = new Date().toISOString();
+    payload.version = version;
+    payload.saved_at = header.created_at;
+    payload.saved_by = this.deviceLabel;
+    return sealEnvelope({ header, dekRaw, payload });
+  }
+
+  // Approval applies only to the exact version the user saw. Never retry
+  // against a changed account or write a filtered payload back to the vault.
+  async #addSubdomain(envelope, dekRaw, guard, choice) {
+    const changed = 'The vault changed. Reopen Touchcode to review the domain again.';
+    const payload = await openEnvelope(envelope, dekRaw);
+    const entry = payload.entries.find((e) => e.id === choice.id);
+    entry.domains.push(choice.hostname);
+    if (!choice.autofill) (entry.autofill_off ??= []).push(choice.hostname);
+    entry.updated_at = new Date().toISOString();
+    const latest = { envelope, maxVersion: envelope.version };
+    const next = await this.#nextVersion(latest, structuredClone(headerOf(envelope)), payload, dekRaw);
+    const filename = filenameForVersion(next.version);
+    const [head] = await this.listVersions();
+    assert(head?.version === envelope.version, changed);
+    assert(await fingerprint(await this.fetchEnvelope(head.filename)) === next.ancestors[0], changed);
+    assert(await store.generation() === guard, 'The lock or storage changed. Reopen Touchcode.');
+    try {
+      await this.backend.createFinal(filename, serializeEnvelope(next));
+    } catch (err) {
+      if (err instanceof BackendConflictError) throw new Error(changed);
+      throw err;
+    }
+    await this.#committed(next, filename, { guard });
+    return next;
   }
 
   // Applies `change({ header, payload, dekRaw })` on top of the newest version and
   // writes it as the next version. Retries on concurrent writes. newDek: encrypt
   // it with a new data key, dekRaw, which `change` must wrap for the slots.
-  async mutate(description, change, { newDek = false } = {}) {
-    const session = await store.getSession();
+  async mutate(description, change, { newDek = false, expected } = {}) {
+    const session = expected ?? await store.getSession(this.backend.id);
     assert(session, 'vault is locked');
     for (let attempt = 1; attempt <= MAX_SAVE_ATTEMPTS; attempt++) {
-      const latest = await this.#latestVerified(session.dekRaw, session.vaultId);
+      const latest = await this.#latestVerified(session);
       const header = structuredClone(headerOf(latest.envelope));
       const payload = structuredClone(latest.payload);
       const dekRaw = newDek ? randomBytes(DEK_BYTES) : session.dekRaw;
       if (newDek) header.rekey = await makeRekey({ vaultId: header.vault_id, epoch: epochOf(header) + 1, oldDekRaw: session.dekRaw });
       await change({ header, payload, dekRaw });
 
-      // Compare-and-swap: write exactly "newest filename in the storage + 1" (junk
-      // included). If anything was written after our read, that name exists and
-      // the create fails with a conflict. Never derive this from locally cached
-      // counters: skipping ahead would let a stale page overwrite newer changes.
-      const version = latest.maxVersion + 1;
-      assert(version > latest.envelope.version, 'next version must be above the base version', { version, base: latest.envelope.version });
-      header.version = version;
-      header.created_at = new Date().toISOString();
-      payload.version = version;
-      payload.saved_at = header.created_at;
-      payload.saved_by = this.deviceLabel;
-      const envelope = await sealEnvelope({ header, dekRaw, payload });
+      const envelope = await this.#nextVersion(latest, header, payload, dekRaw);
+      const { version } = envelope;
       const filename = filenameForVersion(version);
       log.info(`saving "${description}"`, { attempt, version });
+      await store.checkSession(session);
       try {
         await this.backend.createFinal(filename, serializeEnvelope(envelope));
       } catch (err) {
@@ -379,8 +451,7 @@ export class VaultService {
         }
         throw err;
       }
-      await this.#remember(envelope, filename);
-      await store.touchSession({ dekRaw });
+      await this.#committed(envelope, filename, { session, dekRaw });
       return { envelope, payload };
     }
     throw new Error(`Could not save after ${MAX_SAVE_ATTEMPTS} attempts because other devices kept writing. Try again.`);
@@ -390,12 +461,14 @@ export class VaultService {
   // Returns { added, duplicates } (counts).
   async addEntries(entries, description = 'bulk import') {
     assert(Array.isArray(entries) && entries.length > 0, 'Nothing to import.');
+    const session = await store.getSession(this.backend.id);
+    assert(session, 'vault is locked');
     if (missingEntries((await this.refresh()).payload, { entries }).length === 0) return { added: 0, duplicates: entries.length };
     let added = [];
     await this.mutate(`${description} (${entries.length})`, ({ payload }) => {
       added = missingEntries(payload, { entries });
       payload.entries.push(...added);
-    });
+    }, { expected: session });
     log.info('added entries', { added: added.length, duplicates: entries.length - added.length });
     return { added: added.length, duplicates: entries.length - added.length };
   }
@@ -417,7 +490,7 @@ export class VaultService {
   }
 
   async addSecurityKeySlot(key) {
-    const session = await store.getSession();
+    const session = await store.getSession(this.backend.id);
     assert(session, 'vault is locked');
     const { slot, publicKey } = await this.#keySlot(session.vaultId, session.dekRaw, key);
     const saved = await this.mutate(`add key ${slot.label}`, ({ header, payload }) => {
@@ -426,7 +499,7 @@ export class VaultService {
       header.slots.push(slot);
       rememberPublicKey(payload, slot, publicKey);
       rememberModel(payload, slot, key);
-    });
+    }, { expected: session });
     forgetSecret(key);
     return saved;
   }
@@ -436,7 +509,7 @@ export class VaultService {
   // (`age -d -i ~/.ssh/id_ed25519`) gives a code that unlocks like the
   // recovery code. Returns the saved version and the slot.
   async addSshKeySlot(publicKeyText, label) {
-    const session = await store.getSession();
+    const session = await store.getSession(this.backend.id);
     assert(session, 'vault is locked');
     const key = parseSshPublicKey(publicKeyText);
     const name = validateKeyName((label?.trim() || key.comment.slice(0, MAX_KEY_NAME).trim() || `${key.type} key`));
@@ -449,7 +522,7 @@ export class VaultService {
       assert(header.slots.length < MAX_SLOTS, `A vault holds at most ${MAX_SLOTS} keys. Revoke one first.`);
       header.slots.push(slot);
       rememberPublicKey(payload, slot, publicKey);
-    });
+    }, { expected: session });
     return { ...saved, slot };
   }
 
@@ -523,6 +596,7 @@ export class VaultService {
   async createVault({ keys, recoveryCodeBytes, onTouch }) {
     assert(Array.isArray(keys) && keys.length >= 1 && keys.length < MAX_SLOTS, `Enroll 1 to ${MAX_SLOTS - 1} security keys.`);
     assertBytes(recoveryCodeBytes, 'recovery code', 32);
+    const guard = await store.generation();
     const existing = await this.listVersions();
     assert(existing.length === 0, 'A vault already exists in this storage; unlock it instead.');
 
@@ -540,15 +614,29 @@ export class VaultService {
     keys.forEach((key, i) => rememberModel(payload, slots[i], key));
     const envelope = await sealEnvelope({ header, dekRaw, payload });
     const filename = filenameForVersion(1);
+    assert(await store.generation() === guard, 'The lock or storage changed. Start again.');
     await this.backend.createFinal(filename, serializeEnvelope(envelope));
     keys.forEach(forgetSecret);
     log.info('vault created', { vaultId, keys: keys.length });
-    await store.startSession({ dekRaw, vaultId, slotId: slots[0].id });
-    await this.#remember(envelope, filename);
+    await this.#committed(envelope, filename, { guard, unlock: { dekRaw, slotId: slots[0].id } });
     return { envelope, payload };
   }
 
   // ---- export / import ----
+
+  async exportLatest(confirmOffline) {
+    const session = await store.getSession(this.backend.id);
+    assert(session, 'vault is locked');
+    try {
+      await this.refresh();
+    } catch (err) {
+      if (!(err instanceof BackendOfflineError)) throw err;
+      const cache = await this.#cache();
+      if (!cache || !confirmOffline({ version: cache.version, cachedAt: cache.cachedAt })) return null;
+    }
+    await store.checkSession(session);
+    return this.exportFile();
+  }
 
   // The verified current version, as a file that import (or any backend) accepts.
   async exportFile() {
@@ -558,7 +646,7 @@ export class VaultService {
 
   // Writes a version file unchanged. Its version number is sealed into the
   // header, so it keeps it; only valid where nothing at or above it exists.
-  async #storeAsIs(envelope) {
+  async #storeAsIs(envelope, newest, session, guard) {
     const highest = await store.getHighestSeen(this.backend.id, envelope.vault_id);
     if (envelope.version < highest) {
       throw new Error(`This storage already had version ${highest} of that vault, so version ${envelope.version} would look like a rollback. Unlock the current vault and import the file to merge its codes instead.`);
@@ -566,6 +654,12 @@ export class VaultService {
     if (epochOf(envelope) < (await store.getHighestEpoch(this.backend.id, envelope.vault_id))) {
       throw new Error('This storage already had a version of that vault from after a key was revoked or the recovery code was replaced, and the file is from before. Unlock the current vault and import the file to merge its codes instead.');
     }
+    // A key prompt or file import may have taken minutes. A file with a
+    // nonconsecutive version would otherwise skip over a concurrent edit.
+    const latest = (await this.listVersions())[0]?.version ?? 0;
+    assert(latest === newest, 'The destination changed during import. Review it and try again.');
+    if (session) await store.checkSession(session);
+    else assert(await store.generation() === guard, 'The lock or storage changed. Try the import again.');
     const filename = filenameForVersion(envelope.version);
     await this.backend.createFinal(filename, serializeEnvelope(envelope));
     log.info('stored imported vault file', { backend: this.backend.id, version: envelope.version });
@@ -594,28 +688,25 @@ export class VaultService {
     return { payload: await openEnvelope(envelope, found.dekRaw), dekRaw: found.dekRaw, slot: found.slot };
   }
 
-  // Imports a whole encrypted vault file:
-  //   - empty storage, or the same vault newer than anything stored: stored
-  //     as is (verified first when unlocked; if not, a forged file is skipped
-  //     on read like any junk version);
-  //   - same vault, older: its codes missing here are added as a new version;
-  //   - another vault, or this one under another data key: likewise, once its
-  //     key or `recoveryCode` opens it.
-  // Merging needs the stored vault unlocked.
-  // Returns { result: 'stored' | 'merged' | 'unchanged', added, vaultId, version }.
+  // Only fast-forward a nonempty destination when the incoming file is
+  // authenticated and descends from its current head. Otherwise merge
+  // missing accounts, keeping local settings and credentials intact.
   async importEnvelope(envelope, { recoveryCode, rpIds } = {}) {
+    const guard = await store.generation();
     const versions = await this.listVersions();
-    const session = await store.getSession();
+    const session = await store.getSession(this.backend.id);
     const newest = versions[0]?.version ?? 0;
-    const storedVaultId = versions.length === 0 ? null : session?.vaultId ?? (await this.loadForUnlock()).envelope.vault_id;
-    const sameVault = storedVaultId === envelope.vault_id;
-    const outdatedKey = epochOf(envelope) < (await store.getHighestEpoch(this.backend.id, envelope.vault_id));
-    if (storedVaultId === null || (sameVault && envelope.version > newest && !outdatedKey)) {
+    const head = versions.length ? (await this.loadForUnlock()).envelope : null;
+    const sameVault = head?.vault_id === envelope.vault_id;
+    const fastForward = sameVault && head.version === newest && envelope.version > newest &&
+      epochOf(envelope) >= epochOf(head) && envelope.ancestors?.includes(await fingerprint(head));
+    const cached = fastForward && !session ? await store.getCache() : null;
+    // Switching providers while locked can use the verified source cache.
+    if (!head || (fastForward && (session || (cached && await fingerprint(cached.envelope) === await fingerprint(envelope))))) {
       const opened = session && sameVault ? await this.#openImported(envelope, session, { recoveryCode, rpIds }) : null;
-      await this.#storeAsIs(envelope);
+      const filename = await this.#storeAsIs(envelope, newest, session, guard);
       if (opened) {
-        if (opened.slot) await store.startSession({ dekRaw: opened.dekRaw, vaultId: envelope.vault_id, slotId: opened.slot.id });
-        await this.refresh();
+        await this.#committed(envelope, filename, { session, dekRaw: opened.dekRaw ?? session.dekRaw, slotId: opened.slot?.id });
       }
       return { result: 'stored', added: 0, vaultId: envelope.vault_id, version: envelope.version };
     }
@@ -628,14 +719,17 @@ export class VaultService {
     }
 
     const { payload: imported } = await this.#openImported(envelope, session, { recoveryCode, rpIds });
-    const unchanged = { result: 'unchanged', added: 0, vaultId: session.vaultId, version: newest };
+    await store.checkSession(session);
+    const incoming = await fingerprint(envelope);
+    const divergent = sameVault && await fingerprint(head) !== incoming && !head.ancestors?.includes(incoming);
+    const unchanged = { ...(divergent && { divergent }), result: 'unchanged', added: 0, vaultId: session.vaultId, version: newest };
     if (missingEntries((await this.refresh()).payload, imported).length === 0) return unchanged;
     let added = [];
     const saved = await this.mutate(`import from vault version ${envelope.version}`, ({ payload }) => {
       added = missingEntries(payload, imported);
       payload.entries.push(...added);
-    });
+    }, { expected: session });
     log.info('merged imported vault', { from: envelope.version, added: added.length });
-    return { result: 'merged', added: added.length, vaultId: saved.envelope.vault_id, version: saved.envelope.version };
+    return { ...(divergent && { divergent }), result: 'merged', added: added.length, vaultId: saved.envelope.vault_id, version: saved.envelope.version };
   }
 }

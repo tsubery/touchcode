@@ -6,9 +6,10 @@
 //      FIREFOX=/path/to/firefox overrides the browser; TC_E2E_HEADFUL=1 shows it.
 //      A snap Firefox (Ubuntu) cannot read profiles in /tmp: set
 //      GECKO_PROFILE_ROOT=~/snap/firefox/common/tmp (any folder the snap can read).
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,11 +66,14 @@ const { sessionId } = await wd('POST', '/session', {
   capabilities: {
     alwaysMatch: {
       browserName: 'firefox',
+      acceptInsecureCerts: true,
       webSocketUrl: false,
       'moz:firefoxOptions': {
         ...(process.env.FIREFOX ? { binary: process.env.FIREFOX } : {}),
         args: process.env.TC_E2E_HEADFUL ? [] : ['-headless'],
         prefs: {
+          'network.dns.localDomains': 'touchcode.test',
+          'network.proxy.type': 0,
           // A known moz-extension:// origin for the add-on.
           'extensions.webextensions.uuids': JSON.stringify({ [ADDON_ID]: uuid }),
           // WebAuthn goes to WebDriver's virtual authenticators, not real keys.
@@ -197,8 +201,10 @@ try {
   await waitStatus(/QR code read: Example/);
   assert.equal(await value('#add-uri'), qr.text);
   assert.equal(await value('#add-domains'), 'example.com');
+  await type('#add-domains', 'touchcode.test');
   await click('#add');
   await waitStatus(/Added Example/);
+  await visible('#codes .code');
   assert.equal(await text('#codes .code'), '••• •••', 'codes on the settings page start hidden');
   await click('#toggle-codes');
   const shown = (await waitFor(() => { const t = document.querySelector('#codes .code')?.textContent ?? ''; return /^\d{3} \d{3}$/.test(t) && t; }, 'code')).replace(' ', '');
@@ -294,8 +300,8 @@ try {
   await type('#unlock-code', recoveryCode);
   await click('#unlock-code-btn');
   await visible('#v-unlocked');
-  await wd('DELETE', `${S}/webauthn/authenticator/${spare}`);
   step('first key revoked without a touch; the second key and the recovery code still unlock');
+  await checkToolbar(recoveryCode, spare);
 
   step('ALL FIREFOX CHECKS PASSED');
 } catch (err) {
@@ -308,3 +314,80 @@ try {
   rmSync(mediaDir, { recursive: true, force: true });
 }
 process.exit(failed ? 1 : 0);
+
+
+// Exercise Firefox's actual action button, temporary tab permission and
+// script injection on two loopback HTTPS origins, without API overrides.
+async function checkToolbar(recovery, spare) {
+  const key = join(mediaDir, 'key.pem');
+  const cert = join(mediaDir, 'cert.pem');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-keyout', key, '-out', cert, '-subj', '/CN=touchcode.test'], { stdio: 'ignore' });
+  const servers = [];
+  const site = async () => {
+    const server = createHttpsServer({ key: readFileSync(key), cert: readFileSync(cert) }, (_, res) => {
+      res.setHeader('Content-Type', 'text/html');
+      res.end('<input id="otp" autocomplete="one-time-code">');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    servers.push(server);
+    return `https://touchcode.test:${server.address().port}/`;
+  };
+  const toolbar = async () => {
+    await wd('POST', `${S}/moz/context`, { context: 'chrome' });
+    try {
+      const id = ADDON_ID.toLowerCase().replace(/[^a-z0-9_-]/g, '_') + '-browser-action';
+      await js((widget) => CustomizableUI.addWidgetToArea(widget, CustomizableUI.AREA_NAVBAR), id);
+      await click('#' + id + ' .unified-extensions-item-action-button');
+    } finally {
+      await wd('POST', `${S}/moz/context`, { context: 'content' });
+    }
+  };
+  try {
+    const first = await site();
+    const second = await site();
+    await goto(first);
+    await visible('#otp');
+    const original = await wd('GET', `${S}/window`);
+    const windows = () => wd('GET', `${S}/window/handles`);
+    const before = await windows();
+    await toolbar();
+    await waitFor(() => /^\d{6}$/.test(document.querySelector('#otp')?.value), 'toolbar fill');
+    for (let i = 0; i < 50 && (await windows()).length > before.length; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.deepEqual((await windows()).sort(), before.sort(), 'successful fill closes the popup');
+    step('toolbar grant and real script injection filled the bound HTTPS host');
+    await goto(first);
+    await visible('#otp');
+    await wd('DELETE', `${S}/webauthn/authenticator/${spare}`);
+    await toolbar();
+    const popup = await waitForWindow();
+    async function waitForWindow() {
+      for (let i = 0; i < 100; i++) {
+        const handle = (await windows()).find((w) => !before.includes(w));
+        if (handle) return handle;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      throw new Error('Toolbar window did not open');
+    }
+    const focus = (handle) => wd('POST', `${S}/window`, { handle });
+    await focus(popup);
+    await visible('#touch');
+    await focus(original);
+    await goto(second);
+    await visible('#otp');
+    await focus(popup);
+    await js(() => (document.querySelector('details').open = true));
+    await type('#code', recovery);
+    await click('#use-code');
+    await visible('#matches .code');
+    await click('#matches button.primary');
+    await waitStatus(/page changed|permission|access|inject|host/i);
+    await wd('DELETE', `${S}/window`);
+    await focus(original);
+    assert.equal(await value('#otp'), '');
+    step('navigating during unlock prevented both automatic and manual fill');
+  } finally {
+    for (const server of servers) server.close();
+  }
+}

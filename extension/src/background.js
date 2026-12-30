@@ -3,7 +3,7 @@
 // not available in service workers).
 import { ext } from './lib/ext.js';
 import { createLogger } from './lib/log.js';
-import { AUTOLOCK_ALARM, initLogging, lock } from './lib/store.js';
+import { AUTOLOCK_ALARM, initLogging, expireSession } from './lib/store.js';
 
 const log = createLogger('background');
 
@@ -19,7 +19,7 @@ ext().action.onClicked.addListener(async (tab) => {
 ext().alarms.onAlarm.addListener(async (alarm) => {
   await initLogging();
   log.debug('alarm fired', alarm.name);
-  if (alarm.name === AUTOLOCK_ALARM) await lock();
+  if (alarm.name === AUTOLOCK_ALARM) await expireSession(); // Expire only if the current deadline has passed.
 });
 
 ext().runtime.onInstalled.addListener(async (details) => {

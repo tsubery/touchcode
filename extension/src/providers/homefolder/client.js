@@ -2,7 +2,7 @@
 // Contract: <tenant>/llms.txt and /openapi.json ("Browser extensions" and
 // "Generate a public token link" sections).
 import { assert, assertBytes, assertString } from '../../lib/assert.js';
-import { fromBase64, toBase64Url, randomBytes } from '../../lib/bytes.js';
+import { equalBytes, fromBase64, toBase64Url, randomBytes } from '../../lib/bytes.js';
 import { createLogger, describeToken } from '../../lib/log.js';
 import { BackendError, BackendOfflineError } from '../errors.js';
 
@@ -160,10 +160,11 @@ export class HomefolderClient {
   async listFilenames(folder) {
     validateFolder(folder);
     const names = [];
+    const seen = new Set();
     let cursor;
     for (let page = 0; page < 100; page++) {
       const result = await this.operation('list_documents', cursor ? { folder, cursor } : { folder });
-      const items = result.documents ?? result.files ?? result.items ?? result.filenames ?? [];
+      const items = result.documents ?? result.files ?? result.items ?? result.filenames;
       assert(Array.isArray(items), 'list_documents returned an unexpected shape', { keys: Object.keys(result) });
       for (const item of items) {
         const name = typeof item === 'string' ? item : item?.filename ?? item?.name;
@@ -171,10 +172,14 @@ export class HomefolderClient {
         names.push(name);
       }
       cursor = result.next_cursor;
-      if (!cursor) break;
+      if (cursor == null || cursor === '') {
+        assert(!result.has_more, 'list_documents returned an incomplete listing without a cursor');
+        return names;
+      }
+      assert(typeof cursor === 'string' && !seen.has(cursor), 'list_documents returned an invalid or repeated cursor');
+      seen.add(cursor);
     }
-    log.debug('listed folder', { folder, count: names.length });
-    return names;
+    throw new BackendError('The folder listing is incomplete after 100 pages. Refusing to use a partial vault history.');
   }
 
   // Reads an opaque document. Returns raw bytes, or the parsed object if the
@@ -209,11 +214,14 @@ export class HomefolderClient {
     });
     const result = json?.status;
     assert(['created', 'duplicate', 'accepted'].includes(result), 'unexpected create result', { status, result });
-    if (result === 'duplicate' || result === 'created') {
-      const path = String(json.path ?? '');
-      assert(path.endsWith(filename), 'server stored the document under a different name', { path, filename });
+    if (result !== 'accepted' || json.path != null) {
+      const path = json.path;
+      assert(path === `${folder}/${filename}`, 'server stored the document under a different name', { path, filename });
     }
-    if (result === 'accepted') log.warn('token lacks read permission, cannot confirm where the write landed');
+    if (result === 'accepted') {
+      const { content } = await this.readDocument(folder, filename);
+      assert(content instanceof Uint8Array && equalBytes(content, bytes), 'Could not verify the saved vault at its exact destination.');
+    }
     log.info('created document', { folder, filename, result, bytes: bytes.length });
     return result;
   }

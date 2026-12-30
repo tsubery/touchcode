@@ -66,7 +66,7 @@ The saved config sits in `storage.local` under `tc.config`, credentials included
 
 | Member | Contract |
 |---|---|
-| `id` | Stable string for this exact location, such as `homefolder:<tenant>/<folder>`. Rollback records and the offline cache are kept per `id`. |
+| `id` | Stable string for this exact location, such as `homefolder:<tenant>/<folder>`. Rollback records are scoped to the backend and vault. The single offline cache records its originating backend. |
 | `name` | Human-readable, for messages |
 | `list()` | All filenames in the location. Unrelated files are fine: they're ignored. |
 | `read(filename)` | The file's bytes as a `Uint8Array`, or the parsed JSON object if the API insists on parsing it |
@@ -84,4 +84,10 @@ Errors:
 
 ## Moving between providers
 
-Connecting a provider, or going back to the browser, offers to copy the vault: the newest version this browser verified is written to the new location unchanged (`VaultService.importEnvelope`). This works when the new location is empty, or holds an older version of the same vault. The same path imports exported files (see VAULT-FORMAT, "Export files").
+Touchcode locks the page and checks a proposed connection before saving it. A failed check leaves the original configuration in place and the vault locked. Switching offers to copy the latest verified file from the previous location. An empty destination accepts it. With an existing vault, the copy must prove it descends from the newest destination file. Otherwise unlock the destination and import an export of the source to merge the missing codes. See [export files](VAULT-FORMAT.md#export-files).
+
+## Provider limits
+
+Browser storage keeps at most ten versions and prunes older files to fit its byte budget. The budget accounts for base64 expansion and reserves room for the cache and metadata. If the durable write succeeds but the cache update fails, unlock again and check the saved version before retrying.
+
+Homefolder rejects malformed lists, repeated cursors and listings still incomplete after 100 pages. A created or duplicate document must have the exact requested folder and filename. An accepted write requires a read from that path and a byte-for-byte match.

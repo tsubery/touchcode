@@ -35,8 +35,10 @@ jobs:
       matrix:
         node: [22, 24]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ matrix.node }}
       # age and ssh-keygen let the SSH backup tests check interop with the real tools.
@@ -44,13 +46,39 @@ jobs:
         run: ../.github/scripts/apt-install.sh age openssh-client
       - run: npm test
 
+  coverage:
+    name: Unit coverage (Node 26)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 26
+      - run: ../.github/scripts/apt-install.sh age openssh-client
+      - name: Report first-party source coverage
+        shell: bash
+        run: |
+          set -eo pipefail
+          npm run test:coverage | tee "$RUNNER_TEMP/coverage.txt"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            echo '### Unit coverage (browser tests run separately)' >> "$GITHUB_STEP_SUMMARY"
+            echo '```text' >> "$GITHUB_STEP_SUMMARY"
+            sed -n '/start of coverage report/,/end of coverage report/p' "$RUNNER_TEMP/coverage.txt" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   e2e-chromium:
     name: E2E (Chromium)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Install age, ssh-keygen and zip
@@ -67,12 +95,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Install zip, curl, jq and Firefox's libraries
-        run: ../.github/scripts/apt-install.sh zip curl jq xz-utils bzip2 libgtk-3-0 libasound2t64 libdbus-glib-1-2 libx11-xcb1
+        run: ../.github/scripts/apt-install.sh openssl zip curl jq xz-utils bzip2 libgtk-3-0 libasound2t64 libdbus-glib-1-2 libx11-xcb1
       - name: Download Firefox (latest release) and geckodriver
         working-directory: ${{ runner.temp }}
         env:

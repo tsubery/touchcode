@@ -15,7 +15,7 @@ mkdirSync(out, { recursive: true });
 
 const SITE = 'https://login.northwind.example/';
 const ACCOUNTS = [
-  ['Northwind Bank', 'alex', 'northwind.example', 'KRUGS4ZANFZSAYJAORSXG5BAONSWG4TF'],
+  ['Northwind Bank', 'alex', 'login.northwind.example', 'KRUGS4ZANFZSAYJAORSXG5BAONSWG4TF'],
   ['Acme Mail', 'alex@acme.example', 'acme.example', 'JBSWY3DPEHPK3PXP'],
   ['Contoso Cloud', 'admin', 'contoso.example', 'MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U'],
   ['Fabrikam Code', 'alexk', 'fabrikam.example', 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'],

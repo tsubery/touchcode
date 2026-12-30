@@ -10,8 +10,8 @@ import { ext, setExtForTests } from '../src/lib/ext.js';
 import { setLogLevel } from '../src/lib/log.js';
 import { hotp, totp } from '../src/lib/totp.js';
 import { base32Decode, base32Encode } from '../src/lib/base32.js';
-import { parseOtpauthUri, newEntry } from '../src/lib/otpauth.js';
-import { normalizeDomain, hostnameMatches, eligibleTabHostname, suggestDomain, selectForSite, autofillDomain } from '../src/lib/domain.js';
+import { parseOtpauthUri, newEntry, validateEntry } from '../src/lib/otpauth.js';
+import { normalizeDomain, hostnameMatches, eligibleTabHostname, suggestDomain, selectForSite, subdomainChoices, autofillDomain } from '../src/lib/domain.js';
 import { fromBase64Url, toBase64Url, utf8 } from '../src/lib/bytes.js';
 import * as fmt from '../src/lib/vault-format.js';
 import { HomefolderClient, buildPermissionRequestUrl, parseRedirectResult, encodeFolderPath, validateOrigin } from '../src/providers/homefolder/client.js';
@@ -72,7 +72,14 @@ test('otpauth URI parsing', () => {
 
 test('domain binding', () => {
   assert.equal(normalizeDomain(' Example.COM. '), 'example.com');
-  assert.ok(hostnameMatches('login.github.com', 'github.com'));
+  assert.ok(hostnameMatches('GitHub.COM.', 'github.com'));
+  assert.ok(!hostnameMatches('login.github.com', 'github.com'));
+  assert.ok(!hostnameMatches('bank.co.uk', 'co.uk'));
+  assert.throws(() => normalizeDomain('*.github.com'), /invalid label/);
+  assert.throws(() => normalizeDomain('http://github.com'), /HTTPS/);
+  assert.throws(() => normalizeDomain('https://github.com@elsewhere.test'), /credentials/);
+  assert.equal(eligibleTabHostname('http://localhost/'), null);
+  assert.equal(eligibleTabHostname('http://127.0.0.1/'), null);
   assert.ok(!hostnameMatches('evilgithub.com', 'github.com'));
   assert.ok(!hostnameMatches('github.com.evil.io', 'github.com'));
   assert.throws(() => normalizeDomain('localhost'), /two labels/);
@@ -920,11 +927,11 @@ test('codes take a touch every time: opening for codes never unlocks the setting
 test('autofill is on unless turned off for the domain, and the setting stays inside the encrypted vault', async () => {
   const both = entry('GitHub');
   assert.equal(both.autofill_off, undefined, 'entries without the setting, such as older ones, autofill');
-  assert.equal(autofillDomain(both, 'login.github.com'), 'github.com');
+  assert.equal(autofillDomain(both, 'login.github.com'), null);
   assert.equal(autofillDomain(both, 'evilgithub.com'), null);
   assert.equal(autofillDomain(newEntry({ issuer: 'X', secret: SECRET2, domains: ['https://X.example/'], autofill: false }), 'x.example'), null);
   const mixed = { ...both, domains: ['github.com', 'admin.github.com', 'github.dev'], autofill_off: ['admin.github.com', 'github.dev'] };
-  assert.deepEqual(['github.com', 'gist.github.com', 'admin.github.com', 'a.admin.github.com', 'github.dev'].map((h) => autofillDomain(mixed, h)), ['github.com', 'github.com', null, null, null], 'the most specific domain decides');
+  assert.deepEqual(['github.com', 'gist.github.com', 'admin.github.com', 'a.admin.github.com', 'github.dev'].map((h) => autofillDomain(mixed, h)), ['github.com', null, null, null, null], 'only explicitly enabled hosts autofill');
 
   const { vault, enroll } = setup();
   await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
@@ -933,6 +940,91 @@ test('autofill is on unless turned off for the domain, and the setting stays ins
   assert.deepEqual(payload.entries[0].autofill_off, mixed.autofill_off);
   assert.doesNotMatch(JSON.stringify(envelope), /autofill|github/i);
   await assert.rejects(vault.mutate('bad', ({ payload: p }) => (p.entries[0].autofill_off = 'github.com')), /autofill_off/);
+});
+
+test('each hostname is explicit and imported bindings must be canonical', () => {
+  const item = newEntry({ issuer: 'Example', secret: SECRET2, domains: ['example.com', 'https://Login.Example.com/', 'login.example.com'] });
+  assert.deepEqual(item.domains, ['example.com', 'login.example.com']);
+  assert.equal(autofillDomain(item, 'login.example.com'), 'login.example.com');
+  assert.equal(autofillDomain(item, 'deeper.login.example.com'), null);
+  const parentOnly = { ...item, domains: ['example.com'] };
+  assert.deepEqual(selectForSite('login.example.com')([parentOnly, item]), [item]);
+  for (const domain of ['*.example.com', 'https://example.com', 'Example.com', 'localhost', null]) {
+    assert.throws(() => validateEntry({ ...item, domains: [domain] }));
+  }
+  assert.throws(() => validateEntry({ ...item, autofill_off: ['other.example.com'] }), /autofill_off/);
+});
+
+test('subdomain suggestions require a label boundary, skip exact matches and prefer the closest parent', () => {
+  const item = { ...entry('Example'), domains: ['example.com', 'login.example.com'], autofill_off: ['login.example.com'] };
+  for (const hostname of ['example.com', 'login.example.com', 'fakeexample.com', 'example.com.evil.test', 'bad..example.com']) {
+    assert.deepEqual(subdomainChoices([item], hostname), []);
+  }
+  const [choice] = subdomainChoices([item], 'WWW.Login.Example.Com.');
+  assert.equal(choice.hostname, 'www.login.example.com');
+  assert.equal(choice.parent, 'login.example.com');
+  assert.equal(choice.autofill, false);
+  assert.equal('secret' in choice, false);
+  assert.deepEqual(subdomainChoices([{ ...item, deleted: true }], 'www.example.com'), []);
+  assert.deepEqual(subdomainChoices([item, { ...entry('Other'), domains: ['www.example.com'] }], 'www.example.com'), []);
+});
+
+test('one-time approval saves just the selected account and host without unlocking settings', async () => {
+  const { vault, enroll } = setup();
+  const recovery = fmt.newRecoveryCode();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: recovery.bytes });
+  const first = entry('Example');
+  const second = { ...entry('Example', SECRET2), account: 'b' };
+  await vault.addEntries([first, second]);
+  await store.lock();
+  const file = await vault.loadForUnlock();
+  const hostname = 'www.example.com';
+  const decline = await vault.openWithRecoveryCode(file, recovery.code, { hostname, confirmSubdomain: () => null });
+  assert.equal(decline.entries.length, 2);
+  assert.equal((await store.getCache()).version, file.envelope.version);
+  const selected = await vault.openWithSecurityKey(file, RP_ID, {
+    hostname,
+    confirmSubdomain: (choices) => {
+      assert.deepEqual(choices.map((c) => c.id), [first.id, second.id]);
+      return second.id;
+    },
+  });
+  assert.equal(await store.getSession(), null);
+  assert.equal(selected.withheld, 1);
+  assert.deepEqual(selected.entries.map((e) => e.id), [second.id]);
+  assert.equal(autofillDomain(selected.entries[0], hostname), hostname);
+  assert.equal(autofillDomain(selected.entries[0], 'login.example.com'), null);
+  const latest = await vault.loadForUnlock();
+  assert.equal(latest.envelope.version, file.envelope.version + 1);
+  const all = await vault.openWithRecoveryCode(latest, recovery.code);
+  assert.deepEqual(all.entries.map((e) => e.domains), [['example.com'], ['example.com', hostname]]);
+  assert.equal(all.withheld, undefined);
+  const again = await vault.openWithSecurityKey(latest, RP_ID, { hostname, confirmSubdomain: () => assert.fail('exact host') });
+  assert.equal(again.entries.length, 1);
+});
+
+test('a pending subdomain approval cannot override a changed vault, survive lock or write offline', async () => {
+  const { vault, enroll, server } = setup();
+  const recovery = fmt.newRecoveryCode();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: recovery.bytes });
+  const item = entry('Example');
+  await vault.addEntries([item]);
+  const hostname = 'www.example.com';
+  const approve = async (confirmSubdomain) => vault.openWithRecoveryCode(await vault.loadForUnlock(), recovery.code, { hostname, confirmSubdomain });
+  await assert.rejects(approve(async () => {
+    await vault.mutate('remove parent', ({ payload }) => { payload.entries[0].domains = ['new.example']; });
+    return item.id;
+  }), /vault changed/);
+  assert.deepEqual((await vault.current()).payload.entries[0].domains, ['new.example']);
+  await vault.mutate('restore parent', ({ payload }) => { payload.entries[0].domains = ['example.com']; });
+  const version = (await store.getCache()).version;
+  await assert.rejects(approve(async () => {
+    await store.lock();
+    return item.id;
+  }), /lock or storage changed/);
+  server.offline = true;
+  await approve(() => assert.fail('offline'));
+  assert.equal((await store.getCache()).version, version);
 });
 
 test('opening on a site keeps only its codes; the rest are dropped and counted', async () => {
@@ -946,13 +1038,13 @@ test('opening on a site keeps only its codes; the rest are dropped and counted',
   });
   await store.lock();
   const loaded = await vault.loadForUnlock();
-  const onSite = await vault.openWithSecurityKey(loaded, RP_ID, { select: selectForSite('login.github.com') });
+  const onSite = await vault.openWithSecurityKey(loaded, RP_ID, { select: selectForSite('github.com') });
   assert.deepEqual(onSite.entries.map((e) => e.issuer), ['GitHub']);
   assert.equal(onSite.withheld, 1, 'the deleted entry is not counted');
   assert.ok(secrets.every((x) => !JSON.stringify(onSite).includes(x)), 'nothing returned refers to the other secrets');
   const viaCode = await vault.openWithRecoveryCode(loaded, recovery.code, { select: selectForSite('github.com') });
   assert.deepEqual([viaCode.entries.length, viaCode.withheld], [1, 1]);
-  const unknown = await vault.openWithSecurityKey(loaded, RP_ID, { select: selectForSite('nowhere.example') });
+  const unknown = await vault.openWithSecurityKey(loaded, RP_ID, { select: selectForSite('login.github.com') });
   assert.deepEqual([unknown.entries.length, unknown.withheld], [3, 0], 'a site without codes keeps them all, for one touch');
   assert.equal((await vault.openWithSecurityKey(loaded, RP_ID)).withheld, undefined);
 });
@@ -1021,4 +1113,203 @@ test('a browser-only key registered again for every browser: other browsers unlo
   assert.deepEqual(vault.usableKeySlots(loaded.envelope, otherBrowser).map((s) => s.rp_id), ['touchcode.invalid']);
   assert.equal((await vault.openWithSecurityKey(loaded, otherBrowser)).entries[0].issuer, 'GitHub');
   assert.equal(vault.usableKeySlots(loaded.envelope, ['touchcode.invalid', RP_ID]).length, 2, 'both slots still work here');
+});
+
+test('a concurrent touch cannot undo lock or retarget an old save to a new session', async () => {
+  const { vault, localVault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const first = await store.getSession();
+  await assert.rejects(localVault.current(), /locked/);
+  await Promise.all([store.touchSession(first.id), store.lock()]);
+  assert.equal(await store.getSession(), null);
+  await vault.unlockWithSecurityKey(await vault.loadForUnlock(), RP_ID);
+  assert.equal(await store.touchSession(first.id), false);
+  await assert.rejects(vault.mutate('late', async () => {
+    await store.lock();
+    await vault.unlockWithSecurityKey(await vault.loadForUnlock(), RP_ID);
+  }), /session changed/);
+  assert.equal((await vault.current()).envelope.version, 1);
+  await assert.rejects(vault.mutate('expired', async () => {
+    ext().storage.session.data.get('tc.session').unlockedUntil = Date.now() - 1;
+  }), /locked/);
+  assert.equal(await store.getSession(), null);
+});
+
+test('a pending unlock cannot restart a locked session', async () => {
+  const { vault, enroll, evaluatePrf } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const loaded = await vault.loadForUnlock();
+  vault.evaluatePrf = async (slots) => {
+    await store.lock();
+    return evaluatePrf(slots);
+  };
+  await assert.rejects(vault.unlockWithSecurityKey(loaded, RP_ID), /lock or storage changed/);
+  await assert.rejects(vault.openWithSecurityKey(loaded, RP_ID), /lock or storage changed/);
+  assert.equal(await store.getSession(), null);
+});
+
+test('a durable write finished after switching cannot replace the new provider cache', async () => {
+  const { vault, backend, localVault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const { vaultId } = await store.getSession();
+  const create = backend.createFinal.bind(backend);
+  backend.createFinal = async (...args) => {
+    await create(...args);
+    await store.switchConfig({ provider: 'local' });
+    await localVault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  };
+  await assert.rejects(vault.mutate('slow write', () => {}), /Version 2 was saved/);
+  assert.equal(await store.getHighestSeen(backend.id, vaultId), 2);
+  assert.equal((await store.getCache()).backendId, 'local');
+  assert.equal((await localVault.current()).envelope.version, 1);
+});
+
+test('delayed reads cannot roll back the offline cache across edits and key rotation', async () => {
+  const { vault, enroll, server } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const first = await vault.loadForUnlock();
+  const obsolete = await store.getCache();
+  await vault.addEntries([entry('B')]);
+  await assert.rejects(vault.openWithSecurityKey(first, RP_ID), store.StaleSnapshotError);
+  const second = await vault.loadForUnlock();
+  await vault.replaceRecoveryCode(fmt.newRecoveryCode().bytes);
+  await assert.rejects(vault.unlockWithSecurityKey(second, RP_ID), store.StaleSnapshotError);
+  assert.equal((await vault.current()).envelope.version, 3);
+  server.offline = true;
+  assert.equal((await vault.loadForUnlock()).envelope.version, 3);
+  await ext().storage.local.set({ 'tc.cache': obsolete });
+  await assert.rejects(vault.current(), store.StaleSnapshotError);
+  await assert.rejects(vault.loadForUnlock(), store.StaleSnapshotError);
+});
+
+test('import rechecks the destination before storing a nonconsecutive version', async () => {
+  const { localVault, vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const first = (await vault.current()).envelope;
+  const { envelope } = await vault.mutate('second', () => {});
+  await store.lock();
+  const target = localVault.backend;
+  const list = target.list.bind(target);
+  let calls = 0;
+  target.list = async () => {
+    if (++calls === 2) await target.createFinal(fmt.filenameForVersion(1), fmt.serializeEnvelope(first));
+    return list();
+  };
+  await assert.rejects(localVault.importEnvelope(envelope), /destination changed/);
+  assert.deepEqual(await list(), [fmt.filenameForVersion(1)]);
+});
+
+test('independent histories merge missing codes and keep local credential and domain edits', async () => {
+  const { localVault, vault, enroll } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.addEntries([entry('Shared')]);
+  const base = (await vault.current()).envelope;
+  await store.lock();
+  await localVault.importEnvelope(base);
+  await localVault.unlockWithSecurityKey(await localVault.loadForUnlock(), RP_ID);
+  await localVault.mutate('local', ({ payload, header }) => {
+    payload.entries[0].domains = ['local.example'];
+    header.slots[0].label = 'Local key';
+    payload.entries.push(entry('Local', SECRET2));
+  });
+  await store.lock();
+  await vault.unlockWithSecurityKey(await vault.loadForUnlock(), RP_ID);
+  await vault.addEntries([entry('Remote', 'MFRGGZDFMZTWQ2LKNNWG23TPOBYXE43U')]);
+  const { envelope } = await vault.mutate('remote', () => {});
+  await store.lock();
+  await assert.rejects(localVault.importEnvelope(envelope), /Unlock it first/);
+  await localVault.unlockWithSecurityKey(await localVault.loadForUnlock(), RP_ID);
+  const result = await localVault.importEnvelope(envelope);
+  assert.deepEqual([result.result, result.divergent, result.added], ['merged', true, 1]);
+  const state = await localVault.current();
+  assert.deepEqual(state.payload.entries.map((e) => e.issuer), ['Shared', 'Local', 'Remote']);
+  assert.deepEqual(state.payload.entries[0].domains, ['local.example']);
+  assert.equal(state.envelope.slots[0].label, 'Local key');
+});
+
+test('local storage budgets history and reports a committed rotation after a cache failure', async () => {
+  const { localVault, enroll } = setup();
+  const area = ext().storage.local;
+  await localVault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  const fileSize = (await localVault.exportFile()).bytes.length;
+  area.QUOTA_BYTES = 128 * 1024 + 3 * fileSize;
+  await localVault.mutate('prune', () => {});
+  assert.equal((await localVault.listVersions()).length, 1);
+  area.QUOTA_BYTES = 128 * 1024;
+  await assert.rejects(localVault.mutate('full', () => {}), /available browser storage/);
+  assert.equal((await localVault.current()).envelope.version, 2);
+  delete area.QUOTA_BYTES;
+  const set = area.set;
+  area.set = async (data) => {
+    if (data['tc.cache']) throw new Error('quota exceeded');
+    return set(data);
+  };
+  const replacement = fmt.newRecoveryCode();
+  await assert.rejects(localVault.replaceRecoveryCode(replacement.bytes), /Version 3 was saved.*quota exceeded/);
+  assert.equal(await store.getSession(), null);
+  assert.equal(await store.getCache(), null);
+  area.set = set;
+  await localVault.unlockWithRecoveryCode(await localVault.loadForUnlock(), replacement.code);
+  assert.equal((await localVault.current()).envelope.version, 3);
+});
+
+test('Homefolder fails closed on malformed and truncated listings and verifies unconfirmed writes', async () => {
+  const { client, config } = setup();
+  const folder = config.folder;
+  client.operation = async () => ({});
+  await assert.rejects(client.listFilenames(folder), /unexpected shape/);
+  client.operation = async () => ({ documents: [], has_more: true });
+  await assert.rejects(client.listFilenames(folder), /incomplete/);
+  client.operation = async () => ({ documents: [], next_cursor: 'repeat' });
+  await assert.rejects(client.listFilenames(folder), /repeated cursor/);
+  let n = 0;
+  client.operation = async () => ({ documents: [], next_cursor: String(++n) });
+  await assert.rejects(client.listFilenames(folder), /incomplete/);
+  const name = fmt.filenameForVersion(1);
+  client.fetch = async () => Response.json({ status: 'created', path: folder + '/extra-' + name });
+  await assert.rejects(client.createFinal(folder, name, utf8('test')), /different name/);
+  client.fetch = async () => Response.json({ status: 'accepted', path: 'other/' + name });
+  await assert.rejects(client.createFinal(folder, name, utf8('test')), /different name/);
+  client.fetch = async () => Response.json({ status: 'accepted' });
+  client.readDocument = async () => ({ content: utf8('other') });
+  await assert.rejects(client.createFinal(folder, name, utf8('test')), /verify/);
+  client.readDocument = async () => ({ content: utf8('test') });
+  assert.equal(await client.createFinal(folder, name, utf8('test')), 'accepted');
+});
+
+test('offline export needs consent and never hides a rollback', async () => {
+  const { vault, enroll, server } = setup();
+  await vault.createVault({ keys: [enroll()], recoveryCodeBytes: fmt.newRecoveryCode().bytes });
+  await vault.addEntries([entry('B')]);
+  server.offline = true;
+  await store.lock();
+  const originalDate = '2024-01-01T00:00:00.000Z';
+  await ext().storage.local.set({ 'tc.cache': { ...await store.getCache(), cachedAt: originalDate } });
+  await vault.unlockWithSecurityKey(await vault.loadForUnlock(), RP_ID);
+  assert.equal(await vault.exportLatest(() => false), null);
+  const file = await vault.exportLatest(({ version, cachedAt }) => version === 2 && cachedAt === originalDate);
+  assert.equal(parseVaultFile(file.bytes).version, 2);
+  server.offline = false;
+  server.files.delete('secrets/totp/' + fmt.filenameForVersion(2));
+  await assert.rejects(vault.exportLatest(() => assert.fail('must not offer a cached export')), RollbackError);
+});
+
+test('mixed relying parties allow explicit browser-only selection without retrying cancellation', async () => {
+  const { evaluatePrf, localRpIds } = await import('../src/lib/webauthn.js');
+  await withFakeWebauthn([], async (calls) => {
+    const { vault } = setup();
+    const envelope = { slots: localRpIds().map((rp_id, i) => ({
+      rp_id, type: 'fido2-prf', credential_id: toBase64Url(Uint8Array.of(i)), prf_salt: toBase64Url(new Uint8Array(32)),
+    })) };
+    const get = navigator.credentials.get;
+    navigator.credentials.get = async (options) => {
+      if (options.publicKey.rpId !== FF_HOST) throw new DOMException('cancelled', 'NotAllowedError');
+      return get(options);
+    };
+    await assert.rejects(evaluatePrf(envelope.slots), { name: 'NotAllowedError' });
+    assert.equal(calls.length, 0);
+    const result = await evaluatePrf(vault.usableKeySlots(envelope, [FF_HOST]));
+    assert.equal(result.slot.rp_id, FF_HOST);
+    assert.deepEqual(calls, [['get', FF_HOST]]);
+  });
 });

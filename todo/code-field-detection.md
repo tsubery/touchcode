@@ -6,8 +6,8 @@
 
 `fillOtpInPage` in `extension/src/lib/fill.js` looks at the visible `<input>` elements of the top page:
 
-- **Autofill** uses six to eight one-digit boxes, or the only empty field that is marked `autocomplete="one-time-code"` or has a code-like name, ID, placeholder, label or class. Otherwise it fills nothing.
-- **The Fill button** uses the one-digit boxes if there are any, then the focused field, then the same clues.
+- **Autofill** prefers a single empty `autocomplete="one-time-code"` field. Without a marked full-length field it recognizes a contiguous group of empty single-digit boxes under one parent in the same form. Otherwise it looks for one empty field with an OTP clue in its name, ID, placeholder, accessibility label or class.
+- **The Fill button** can overwrite a coherent split group. For a single input it prefers the focused field, then an explicit OTP field or another likely code field.
 
 **Workaround for a missed field:** click it on the page, then press **Fill**, or copy the code.
 

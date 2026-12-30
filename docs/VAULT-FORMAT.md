@@ -10,12 +10,15 @@ Each save produces one immutable file, `vault.<version>.bin`, in the vault's sto
   "version": 42,                                // equals the filename's number
   "created_at": "2026-12-16T22:11:07.280Z",
   "slots": [ /* key slots, see below */ ],
+  "ancestors": ["<b64url SHA-256>", "..."],     // optional, most recent parent first
   "rekey": { "epoch": 1, "proof": "<b64url 32>" }, // absent until the DEK is first replaced
   "payload": { "alg": "A256GCM", "iv": "<b64url 12>", "ct": "<b64url>" }
 }
 ```
 
 Everything except `payload` is the **header**.
+
+On each edit, prepend the SHA-256 digest of the canonical bytes of the verified parent envelope to its `ancestors` list. Keep at most 32 digests, encoded as unpadded base64url. This authenticated list bounds the header size and lets an importing browser recognize an exact ancestor even when versions have been pruned. Two copies can have the same vault ID and version number and still have different contents.
 
 ## Keys
 
@@ -107,7 +110,7 @@ Revoking a slot and replacing the recovery code both write a new version with a 
     "id": "<b64url>", "issuer": "GitHub", "account": "alice",
     "secret": "<base32, normalized>", "algorithm": "SHA1|SHA256|SHA512",
     "digits": 6, "period": 30,
-    "domains": ["github.com"],                // filled only on these and their subdomains
+    "domains": ["github.com"],                // exact HTTPS hostnames only
     "autofill_off": [],                       // optional; those of "domains" filled only on a click
     "created_at": "...", "updated_at": "..."
   }],
@@ -117,12 +120,14 @@ Revoking a slot and replacing the recovery code both write a new version with a 
 }
 ```
 
+Each `domains` value is a lowercase ASCII hostname, with internationalized names encoded as punycode and the final dot removed. List each permitted hostname separately, including any login subdomain. Wildcards are invalid. An empty list permits copying only. Each `autofill_off` value must also appear in `domains`. Bindings apply to HTTPS on any port, and the origin must stay the same from opening the codes window through filling.
+
 ## Rules
 
 1. **Append-only.** Write `vault.<N+1>.bin` as an exact, never-overwritten filename (`Final: true` on Homefolder). `N` is the highest version number among **all** files in the location, including files that fail to verify. A conflict means another device won the race: re-read and re-apply the change.
 2. **Reading.** Take the newest file that decrypts with the DEK. Skip and log files that don't, with one exception: if a file's `rekey.proof` matches the DEK in use, that DEK was replaced. Lock and unlock again. Never save on top with the old DEK, which would undo a revocation.
 3. **Rollback.** Each browser remembers the highest version it has verified, per storage location and `vault_id`. It refuses to load anything older from that location. It also remembers the highest `rekey.epoch`, and skips files with a lower one.
-4. **Revoking** a slot replaces the DEK, so the slot opens no version written from then on. Older versions and exported files stay readable with it: if a key was lost, delete them (browser storage keeps only the newest 10, and the extension offers to delete those).
+4. **Revoking** a slot replaces the DEK, so the slot opens no version written from then on. Older versions and exported files stay readable with it: if a key was lost, delete them (browser storage keeps up to ten versions as space permits, and the extension offers to delete older versions).
 
 ## Export files
 
@@ -130,6 +135,6 @@ An export is one version file, byte for byte: canonical JSON as above, named `to
 
 Importing a file:
 - **Empty location:** the file is stored unchanged as `vault.<version>.bin`. Its version number is sealed into the header, so it can't be renumbered without the DEK. It's refused if this browser has already seen a higher version of that vault there (rule 3).
-- **Same vault, newer than every file there:** stored unchanged. This is how switching providers carries the vault along.
-- **Same vault, not newer:** the vault must be unlocked. Entries the file has and the vault lacks (by `id`, or by `secret`) are added in a new version. Deleted codes come back this way. A file from another `rekey.epoch` has another DEK, so it needs one of its own keys or its recovery code, like a different vault.
+- **Same vault with verified ancestry.** A newer file can be stored unchanged if its authenticated `ancestors` includes the exact newest destination file and its key epoch is at least as high. An unlocked import authenticates the incoming file. A locked provider switch requires a match to the verified source cache.
+- **Other copies of the same vault.** Unlock the destination to merge, including when history is absent or too short to establish ancestry. The destination keeps its existing credentials, domains and edits. Entries the file has and the vault lacks (by `id`, or by `secret`) are added in a new version. Deleted codes come back this way. A file from another `rekey.epoch` has another DEK, so it needs one of its own keys or its recovery code, like a different vault.
 - **Different vault:** the same merge, once the file opens with one of its security keys enrolled in this browser, or its recovery code.

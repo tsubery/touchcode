@@ -11,13 +11,14 @@ export function normalizeDomain(input) {
   let value = input.trim().toLowerCase();
   assert(value.length > 0, 'domain is empty');
   if (!/^[a-z][a-z0-9+.-]*:\/\//.test(value)) value = `https://${value}`;
-  let host;
+  let url;
   try {
-    host = new URL(value).hostname;
+    url = new URL(value);
   } catch {
-    assert(false, 'not a valid domain', { input: input.slice(0, 100) });
+    assert(false, 'not a valid domain');
   }
-  host = host.replace(/\.$/, '');
+  assert(url.protocol === 'https:' && !url.username && !url.password, 'Enter a hostname or an HTTPS URL without credentials.');
+  const host = url.hostname.replace(/\.$/, '');
   const labels = host.split('.');
   assert(labels.length >= 2, 'domain must have at least two labels (e.g. example.com)', { host });
   assert(labels.every((l) => LABEL.test(l)), 'domain has an invalid label', { host });
@@ -38,24 +39,36 @@ export function suggestDomain(name) {
   return labels.length >= 2 && labels.every((l) => LABEL.test(l)) ? labels.join('.') : '';
 }
 
-// True when `hostname` is the bound domain or one of its subdomains.
-// "login.github.com" matches "github.com"; "evilgithub.com" does not.
+// Each hostname needs its own binding, including login and www subdomains.
 export function hostnameMatches(hostname, domain) {
   if (typeof hostname !== 'string' || typeof domain !== 'string') return false;
-  const h = hostname.toLowerCase().replace(/\.$/, '');
-  const d = domain.toLowerCase();
-  return h === d || h.endsWith(`.${d}`);
+  return hostname.toLowerCase().replace(/\.$/, '') === domain.toLowerCase();
 }
 
 export function entryMatchesHostname(entry, hostname) {
   return Array.isArray(entry.domains) && entry.domains.some((d) => hostnameMatches(hostname, d));
 }
 
-// The bound domain through which this entry may be filled on hostname without a
-// click, or null. The most specific domain decides, so login.example.com can
-// differ from example.com. entry.autofill_off lists the domains with it off.
+// A suggestion is never a fill permission. Offer each account once, using
+// its most specific configured parent for the autofill preference.
+export function subdomainChoices(entries, hostname) {
+  const live = entries.filter((e) => !e.deleted);
+  if (live.some((e) => entryMatchesHostname(e, hostname))) return [];
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (!host.split('.').every((label) => LABEL.test(label))) return [];
+  const choices = [];
+  for (const entry of live) {
+    const parent = entry.domains.filter((d) => host.endsWith('.' + d)).sort((a, b) => b.length - a.length)[0];
+    if (!parent) continue;
+    const { id, issuer, account } = entry;
+    choices.push({ id, issuer, account, parent, hostname: host, autofill: !!autofillDomain(entry, parent) });
+  }
+  return choices;
+}
+
+// The exact binding may allow manual fill only.
 export function autofillDomain(entry, hostname) {
-  const [domain] = entry.domains.filter((d) => hostnameMatches(hostname, d)).sort((a, b) => b.length - a.length);
+  const domain = entry.domains.find((d) => hostnameMatches(hostname, d));
   return domain && !entry.autofill_off?.includes(domain) ? domain : null;
 }
 
@@ -69,7 +82,7 @@ export function selectForSite(hostname) {
   };
 }
 
-// Only https pages are eligible for autofill (plus http://localhost for testing).
+// Both manual and automatic fill require an HTTPS page.
 export function eligibleTabHostname(url) {
   if (typeof url !== 'string') return null;
   let u;
@@ -78,7 +91,5 @@ export function eligibleTabHostname(url) {
   } catch {
     return null;
   }
-  if (u.protocol === 'https:') return u.hostname;
-  if (u.protocol === 'http:' && (u.hostname === 'localhost' || u.hostname === '127.0.0.1')) return u.hostname;
-  return null;
+  return u.protocol === 'https:' ? u.hostname : null;
 }

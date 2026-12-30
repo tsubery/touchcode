@@ -1,6 +1,6 @@
 # Touchcode
 
-**Your two-factor codes, verified by your hardware fingerprint scanner.** Touchcode is a browser extension for Chrome, Edge and Firefox. It keeps your TOTP codes in an end-to-end encrypted vault that only your FIDO2 security key can open. It asks for a fingerprint verification every time you need a code.
+**Your two-factor codes, protected by a FIDO2 security key.** Touchcode keeps TOTP codes in an end-to-end encrypted vault for Chrome, Edge and Firefox. Security-key unlock requires user verification, such as a fingerprint or a PIN. A recovery code or an enrolled SSH backup can also open the vault.
 
 <table>
   <tr>
@@ -18,7 +18,7 @@
 - **A touch for every code.** Getting a code never relies on an unlocked session. Each time, your key decrypts the vault (WebAuthn PRF, CTAP2 `hmac-secret`) into one small window, which closes after a fill, a copy or two minutes.
 - **Only this site's code.** On a site that has a code, the others are dropped from memory right after decrypting. See [what that protects against, and what it doesn't](#malware-what-the-touch-limits).
 - **Touch and done.** On a site with one code, the touch fills it in and closes the window, without showing the code. You can turn this off for any domain.
-- **Phishing-resistant fill.** Each code is bound to its domains and is filled only there. The fill script re-checks the page's hostname before typing, so a lookalike site gets nothing.
+- **Phishing-resistant fill.** Both automatic and manual fill require HTTPS and an exact hostname match. Before typing, Touchcode checks that the page still has the same origin (scheme, hostname and port) as when the codes window opened.
 - **No server to trust.** The vault lives in your browser. Cloud sync is optional, and the provider only ever stores ciphertext. Homefolder is the first provider, and adding others is straightforward ([`docs/STORAGE-PROVIDERS.md`](docs/STORAGE-PROVIDERS.md)).
 - **Hard to lock yourself out.** Enroll several keys, such as an everyday key and a spare, and name each one. A recovery code opens the vault if every key is lost, and so can an **SSH key backup**: a code encrypted to your SSH public key with [age](https://age-encryption.org).
 - **Bring your codes, take your vault.** Add codes from a QR image (file or pasted screenshot), the webcam, an `otpauth://` link or the secret. Bulk import from LastPass Authenticator. Export the whole encrypted vault to a file, and import it into another browser or provider.
@@ -62,11 +62,12 @@ Scan a QR screenshot or hold the code up to your webcam, paste an `otpauth://` l
 ```sh
 cd extension
 npm test           # unit tests (Node 20+)
+npm run test:coverage  # first-party unit coverage (Node 26.7+), excludes vendor code
 npm run build      # dist/chrome, dist/firefox, zips; prints the Chrome extension ID
 npm run test:e2e   # needs Playwright + Chromium; TC_E2E_VERBOSE=1 for full logs
 npm run screenshots  # README screenshots, also with Playwright + Chromium
 npm run build && GECKODRIVER=/path/to/geckodriver node tests/e2e/firefox.mjs
-                   # Firefox; for Ubuntu's snap Firefox add GECKO_PROFILE_ROOT=~/snap/firefox/common/tmp
+                   # Needs OpenSSL for the local HTTPS toolbar test and a recent Firefox with virtual authenticators
 ```
 
 ### Releases
@@ -75,6 +76,8 @@ Bump `version` in `extension/package.json`, commit, then push a matching tag: `g
 
 - `touchcode-<version>.crx`: the Chrome extension, signed by `scripts/crx.mjs` (no dependencies; its output matches Chromium's own packer byte for byte). The signing key comes from the `CHROME_CRX_KEY` repository secret. It must match `chrome-public-key.txt`, because Chrome takes the extension ID from the signing key; the release fails if it doesn't.
 - `touchcode-<version>.xpi`: the Firefox extension, signed by addons.mozilla.org (unlisted) when the `AMO_API_KEY` and `AMO_API_SECRET` secrets hold AMO API credentials. Without them it is published unsigned, as `touchcode-<version>-unsigned.xpi`.
+
+Release notes read the minimum browser versions from the built manifests. Separate jobs sign each browser package and publish the artifacts. Firefox signing installs the pinned web-ext tool from `.github/signing/package-lock.json` before the signing step receives its credentials.
 
 A tag with a hyphen, such as `v<version>-beta.1`, makes a prerelease. `node scripts/crx.mjs keygen <private-key.pem>` makes a new Chrome signing key and replaces `chrome-public-key.txt`, which changes the extension ID.
 
@@ -101,7 +104,7 @@ Get the packed extension from the repository's Releases page, or build it yourse
    - **otpauth:// link:** paste it.
    - **Secret:** type the base32 secret.
 
-   Then check the domains where the code may be filled. They are guessed from the issuer as *name*.com. Untick **Fill automatically** if you'd rather press **Fill** yourself; **Domains** next to a code changes this later, for each domain. The setting is stored inside the encrypted vault.
+   Check the suggested hostname against the login page. Each hostname needs its own entry in the list. For example, enter `example.com, login.example.com` to allow both. If no code matches `www.example.com` but you have a code for `example.com`, the codes window asks whether to add that exact hostname. Choose the account to update or **Not now** to skip. The new hostname inherits the closest listed parent’s autofill setting. Check that you trust the full hostname before accepting. Wildcards are unsupported. Use **Domains** next to an existing code to add a login subdomain or switch off automatic fill for a specific host. These settings stay inside the encrypted vault.
 4. **Use it.** Click the toolbar button and touch any enrolled key. If the site has one code and autofill is on, the code is filled in and the window closes. Autofill only uses an empty field that clearly asks for a one-time code. If it finds none, or several, or the site has more than one code, nothing is filled and the window shows the site's codes: press **Fill** (click the field on the page first if Touchcode doesn't recognize it), or click the code to copy it. Codes for other sites are dropped from memory right after decrypting: **Show other codes** takes another touch (or the recovery code again). On a site with no code, every code is kept but none is rendered until you press **Show all codes**. The window closes after a fill or copy, or after two minutes, and the next code takes another touch.
 
 ### Cloud sync and backup (optional)
@@ -124,6 +127,8 @@ Unlocking first is unavoidable: adding a key means encrypting the vault's data k
 
 **Revoking a key:** press **Revoke** next to it under **Keys**. The vault gets a new data key, which the revoked key can't open. Your other keys, the recovery code and SSH key backups keep working, and you don't need them at hand: a backup key can stay in the safe. **Replace recovery code** works the same way.
 
+When replacing the recovery code, save the new code before confirming the change. If the vault was saved but the cache update failed, unlock again with the new code or a security key.
+
 Older versions and exported files still open with the revoked key. In browser storage, Touchcode offers to delete the older versions. At a cloud provider, delete them yourself: Touchcode names the folder and files, but its token can't delete anything. In Homefolder the files are also Final, which no token can delete.
 
 ### SSH key backup
@@ -138,7 +143,7 @@ Press **Bulk import** and pick the export file. Supported: LastPass Authenticato
 
 ### Export and import
 
-**Export encrypted vault** downloads the newest version as `touchcode-vault-<id>-v<N>.json`. On a fresh browser or an empty provider, **import an exported vault file** stores it unchanged, and you unlock it with the recovery code. Importing into an unlocked vault adds the codes it's missing, from an older copy of the same vault or from another vault (after its recovery code).
+**Export encrypted vault** refreshes the vault first. When offline, Touchcode shows the cached version and date and asks before exporting it. The file is saved as `touchcode-vault-<id>-v<N>.json`. On a fresh browser or an empty provider, **import an exported vault file** stores it unchanged, and you unlock it with the recovery code. When importing into an existing vault, Touchcode can adopt a verified newer file if it includes the current version in its recent history. Otherwise unlock the destination to merge missing codes. Existing credentials, domains and edits are kept during a merge. Review both copies if they changed independently.
 
 ## Security model
 
@@ -147,7 +152,7 @@ Press **Bulk import** and pick the export file. Supported: LastPass Authenticato
 | Cloud provider or the account is compromised | Attacker gets ciphertext only. On Homefolder every version is immutable, and junk files are skipped. |
 | An old version is served to hide newer ones | Detected: each browser refuses versions older than the newest it has verified in that location. |
 | Homefolder token stolen | It works from anywhere until you revoke it in Homefolder, but only for `list`, `read` and `create` on the vault folder: the thief gets ciphertext and can add junk files, which are skipped. Existing versions can't be changed or deleted. |
-| Lookalike phishing site | No Fill offered, and the fill script re-checks the page's hostname before typing. |
+| Lookalike phishing site | Fill requires a listed HTTPS hostname. The script rechecks the hostname and original tab origin before typing. |
 | Lost security key | Unlock with another key or the recovery code, then revoke the lost key. It can't open anything saved from then on. Delete old versions and exported files, which it still opens (see VAULT-FORMAT rule 4). |
 | Exported file stolen | Ciphertext only. It opens with the vault's keys, recovery code or SSH key backups as of the export, including those revoked later. |
 | SSH private key stolen | Opens the vault, like the recovery code: revoke that SSH key backup. Only one key's backup is affected. |
@@ -158,7 +163,7 @@ Press **Bulk import** and pick the export file. Supported: LastPass Authenticato
 No extension can protect secrets from malware that runs as you: it can read the browser's memory, inject script into extension pages, or show you a fake prompt to touch the key. What Touchcode does is make each exposure small, and make it cost a physical touch.
 
 - **No standing access to codes.** The codes window decrypts only after a touch, and every opening takes a new one. It never uses the settings page's unlocked session. The key gives its unlock secret (the PRF output) only to a touch, so malware cannot pull codes whenever it likes: it has to wait until you touch the key, or trick you into it.
-- **Only the current site's secrets are kept.** On a site that has codes, the window keeps just those entries and drops the rest right after decrypting. It zeroes the decrypted bytes and its copy of the data key. So a memory dump, a screenshot or a script reaching into that window gets one site's secret, not the whole vault. **Show other codes** takes another touch.
+- **Only the current site's secrets are kept.** On a site that has codes, the window keeps just those entries and drops the rest right after decrypting. It zeroes the decrypted bytes and its copy of the data key. On a site without an exact match, a domain confirmation can hold the key for up to two minutes while you decide, so the window can save the change without another touch. So a memory dump, a screenshot or a script reaching into that window gets one site's secret, not the whole vault. **Show other codes** takes another touch.
 - **Short lifetime.** The codes window closes after a fill, a copy or two minutes, and its memory goes with it.
 
 What this does not cover:
@@ -174,8 +179,8 @@ What this does not cover:
 - **Key names are visible to the provider.** They are in the authenticated but unencrypted header, so the unlock screen can show them.
 - **Browser storage is per profile.** Removing the extension deletes a vault stored only in the browser. Export it, or connect a provider.
 - **Copied codes stay on the clipboard.** Extensions can't reliably clear it after the codes window closes, so prefer Fill.
-- **One key name for every browser.** Keys are enrolled for `touchcode.invalid` (see VAULT-FORMAT). That needs host permission for that one reserved name: Chrome lists it at install as access to touchcode.invalid, and Firefox may ask the first time a key is used. Any other extension with access to that name, or to all sites, could also ask your key for a vault's PRF output, though still only with your fingerprint and the vault's key IDs and salts.
-- **Firefox: use version 150 or newer.** Older Firefox (tested: 147) only lets an extension use its own per-install address, so keys enrolled there work only in that install. A temporary add-on (about:debugging) gets a new address each time Firefox starts, so its keys stop working after a restart, and you need the recovery code. Both end-to-end tests pass, in Chromium and in Firefox 147 and 162 (`tests/e2e/firefox.mjs`). On 162, keys are enrolled for `touchcode.invalid`. The Firefox build passes `web-ext lint` with 0 errors. Its two warnings concern `data_collection_permissions`, which Firefox versions older than 140 ignore.
+- **One key name for every browser.** Keys are enrolled for `touchcode.invalid` (see VAULT-FORMAT). That needs host permission for that one reserved name: Chrome lists it at install as access to touchcode.invalid, and Firefox may ask the first time a key is used. Any other extension with access to that name, or to all sites, could also ask your key for a vault's PRF output, though still only with user verification and the vault's key IDs and salts.
+- **Firefox: use version 150 or newer.** Older Firefox (tested: 147) only lets an extension use its own per-install address, so keys enrolled there work only in that install. A temporary add-on (about:debugging) gets a new address each time Firefox starts, so its keys stop working after a restart, and you need the recovery code. If your vault also contains a key enrolled only in this browser, choose the browser-only key button to use it. The Firefox build passes `web-ext lint` with 0 errors. Its two warnings concern `data_collection_permissions`, which Firefox versions older than 140 ignore.
 - **Some fingerprint keys don't unlock in Chrome on Linux.** Seen with the Feitian BioPass FIDO2: it registers, but Chrome says it isn't registered when unlocking, because of [how Chrome words the request](todo/chrome-feitian-biopass.md). It works in Firefox. In Chrome, use another key, the recovery code or an SSH key backup.
 - **The webcam** needs the browser's camera permission for the extension. Chrome and Firefox ask the first time.
 

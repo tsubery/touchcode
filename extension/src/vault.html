@@ -66,6 +66,7 @@
       <p class="small muted" id="locked-keys"></p>
       <div class="row">
         <button id="unlock-key" class="primary">Unlock with security key</button>
+        <button id="unlock-local-key" hidden>Use a browser-only key</button>
       </div>
       <details id="recovery-unlock">
         <summary>Unlock with recovery code or SSH backup code</summary>
@@ -116,7 +117,7 @@
             <label><span>Period (s)</span><input id="add-period" type="number" value="30" min="1" max="300"></label>
           </div>
         </div>
-        <label><span>Domains where this code may be filled (comma separated, required)</span><input id="add-domains" placeholder="github.com"></label>
+        <label><span>Exact HTTPS hostnames (comma separated, required)</span><input id="add-domains" placeholder="example.com, login.example.com"></label>
         <label class="check"><input type="checkbox" id="add-autofill" checked> Fill automatically on these domains after a touch</label>
         <div class="row"><button id="add" class="primary">Save code</button><button id="add-cancel">Cancel</button></div>
       </div>
@@ -127,7 +128,7 @@
         <div id="bulk-review" hidden>
           <p class="small" id="bulk-summary"></p>
           <table>
-            <thead><tr><th><input type="checkbox" id="bulk-all" checked aria-label="Select all"></th><th>Code</th><th>Domains where it may be filled (guessed, so check them: codes are filled there automatically; empty means copy only)</th></tr></thead>
+            <thead><tr><th><input type="checkbox" id="bulk-all" checked aria-label="Select all"></th><th>Code</th><th>Exact HTTPS hostnames (check guesses before import, leave empty for copy only)</th></tr></thead>
             <tbody id="bulk-rows"></tbody>
           </table>
           <div class="row" style="margin-top:8px"><button id="bulk-save" class="primary">Import selected codes</button></div>
@@ -195,7 +196,7 @@
   <dialog id="domains-dialog" aria-labelledby="domains-title">
     <form id="domains-form">
       <h2 id="domains-title"></h2>
-      <p class="small muted">This code may be filled only on these domains and their subdomains. With autofill on, it is filled as soon as you touch your key, and the window closes.</p>
+      <p class="small muted">Fill requires HTTPS and an exact hostname match. Add each login subdomain separately. Enable Autofill to fill after a touch and close the window.</p>
       <div id="domains-rows"></div>
       <button type="button" id="domains-more">Add domain</button>
       <p id="domains-error" class="status error" role="alert" hidden></p>

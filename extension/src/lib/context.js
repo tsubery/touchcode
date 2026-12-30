@@ -17,6 +17,5 @@ export async function loadContext() {
 // session belongs to the previous storage's vault, so it ends here.
 export async function saveStorage(config) {
   getProvider(config.provider).validateConfig(config);
-  await store.lock();
-  await store.setConfig(config);
+  await store.switchConfig(config);
 }

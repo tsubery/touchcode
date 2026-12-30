@@ -67,11 +67,19 @@ export async function busy(button, statusNode, fn) {
 // code is null while the row's code is hidden.
 // options.concealed: codes start hidden and are not even computed; clicking one
 // shows it, and stop.revealAll(on) shows or hides them all.
-export function renderCodeList(container, entries, { actions, emptyText = 'No codes yet.', concealed = false } = {}) {
+export function renderCodeList(container, entries, { actions, emptyText = 'No codes yet.', concealed = false, isActive = () => true } = {}) {
   container.replaceChildren();
   container.classList.add('code-list');
+  let timer;
+  const decoded = new Map();
   const stop = () => {
+    if (stopped) return;
     stopped = true;
+    clearTimeout(timer);
+    for (const bytes of decoded.values()) bytes.fill(0);
+    decoded.clear();
+    container.replaceChildren();
+    stop.revealAll = () => {};
   };
   stop.revealAll = () => {};
   stop.painted = Promise.resolve();
@@ -80,13 +88,14 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
     container.append(el('p', { class: 'muted' }, emptyText));
     return stop;
   }
-  const decoded = new Map(entries.map((e) => [e.id, base32Decode(e.secret)]));
+  for (const e of entries) decoded.set(e.id, base32Decode(e.secret));
   const rows = entries.map((entry) => {
     const codeNode = el('button', { class: 'code' }, '------');
     const timer = el('span', { class: 'timer' });
     const extra = el('span', { class: 'row-actions' });
     const row = { entry, codeNode, timer, extra, lastCounter: null, revealed: !concealed, painted: null };
     codeNode.addEventListener('click', async () => {
+      if (stopped || !isActive()) return;
       if (!row.revealed) {
         row.revealed = true;
         log.info('showing code', { entry: entry.id });
@@ -133,6 +142,7 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
   };
   async function paint() {
     for (const r of rows) {
+      if (stopped || !isActive()) return;
       if (!r.revealed) {
         if (r.painted !== 'hidden') hide(r);
         continue;
@@ -144,6 +154,7 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
       }
       try {
         const { code, counter, remainingSeconds } = await totp(decoded.get(r.entry.id), r.entry);
+        if (stopped || !isActive() || !r.revealed) return;
         r.timer.textContent = `${remainingSeconds}s`;
         r.timer.classList.toggle('low', remainingSeconds <= 5);
         if (counter !== r.lastCounter) {
@@ -160,7 +171,7 @@ export function renderCodeList(container, entries, { actions, emptyText = 'No co
   }
   const tick = async () => {
     await paint();
-    if (!stopped) setTimeout(tick, 1000 - (Date.now() % 1000) + 5);
+    if (!stopped && isActive()) timer = setTimeout(tick, 1000 - (Date.now() % 1000) + 5);
   };
   // Actions appear only once a code is computed, so wait for this before focusing one.
   stop.painted = tick();

@@ -7,6 +7,9 @@
   <style>
     body { padding: 14px; }
     header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    #add-host { margin: auto; width: 360px; color: var(--fg); overflow-wrap: anywhere; }
+    #add-host::backdrop { background: #0005; }
+    #host-choices > div { border-top: 1px solid var(--line); padding: 10px 0; }
     #search { margin-bottom: 8px; }
     #list { max-height: 420px; overflow: auto; }
     details summary { cursor: pointer; color: var(--muted); margin: 10px 0 6px; }
@@ -27,11 +30,21 @@
   <section id="touch" hidden>
     <p id="touch-prompt">Touch your security key to get a code.</p>
     <button id="touch-key" class="primary">Use security key</button>
+    <button id="touch-local-key" hidden>Use a browser-only key</button>
     <details>
       <summary>Use the recovery code or an SSH backup code instead</summary>
       <div class="row"><input id="code" autocomplete="off" spellcheck="false" placeholder="ABCD-EFGH-…" style="flex:1"><button id="use-code">Open</button></div>
     </details>
   </section>
+
+  <dialog id="add-host" class="card" aria-labelledby="host-question">
+    <form method="dialog">
+      <h2 id="host-question">Add <bdi id="new-host"></bdi> to your domains?</h2>
+      <p>Only add this exact hostname if you trust it to receive your code.</p>
+      <div id="host-choices"></div>
+      <button id="skip-host" value="" autofocus>Not now</button>
+    </form>
+  </dialog>
 
   <section id="codes" hidden>
     <div id="matches"></div>

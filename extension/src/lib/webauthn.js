@@ -96,7 +96,7 @@ export function explainWebauthnError(err) {
     case 'SecurityError':
       return `The browser refused to use a security key here. Keys that work in every browser need Chrome or Edge, or Firefox 150 or newer, and Touchcode must be allowed to access ${SHARED_RP_ID} (its site access settings). (${err.message})`;
     case 'NotSupportedError':
-      return 'The security key or browser does not support the required options (PRF / hmac-secret with fingerprint).';
+      return 'The security key or browser does not support the required options (PRF / hmac-secret with user verification).';
     default:
       return err?.message ?? String(err);
   }

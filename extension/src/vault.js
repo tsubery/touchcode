@@ -3,7 +3,7 @@ import { createLogger } from './lib/log.js';
 import * as store from './lib/store.js';
 import { loadContext, saveStorage } from './lib/context.js';
 import { $, el, show, setStatus, busy, renderCodeList } from './lib/ui.js';
-import { cloudProviders } from './providers/index.js';
+import { cloudProviders, getProvider } from './providers/index.js';
 import { ForeignVaultError, NoVaultError, parseVaultFile, validateKeyName } from './lib/vault-service.js';
 import { filenameForVersion, newRecoveryCode, parseEnvelope } from './lib/vault-format.js';
 import { SHARED_RP_ID, enrollSecurityKey, hasKeyAccess, localRpIds, ownRpId, explainWebauthnError, requestKeyAccess } from './lib/webauthn.js';
@@ -123,28 +123,26 @@ let switching = false;
 // Moves to another storage and offers to take the vault along: the cache
 // holds the newest version this browser verified in the storage it leaves.
 async function switchStorage(config) {
+  if (switching) return;
   switching = true;
+  clearUnlocked();
   try {
-    await moveTo(config);
+    await store.lock();
+    const provider = getProvider(config.provider);
+    const result = await provider.check?.(config, providerEnv());
+    await moveTo(config, result);
   } finally {
     switching = false;
+    await refreshAll();
   }
-  await refreshAll();
 }
 
-async function moveTo(config) {
+async function moveTo(config, check) {
   const previous = await store.getCache();
   await saveStorage(config);
   ctx = await loadContext();
-  const notes = [];
-  let level = 'ok';
-  if (ctx.provider.check) {
-    const result = await ctx.provider.check(config, providerEnv());
-    notes.push(result.message);
-    if (result.level !== 'ok') level = result.level;
-  } else {
-    notes.push(`Now using ${ctx.provider.name}.`);
-  }
+  const notes = [check?.message ?? `Now using ${ctx.provider.name}.`];
+  let level = check?.level ?? 'ok';
   if (previous?.envelope && previous.backendId !== ctx.backend.id) {
     const envelope = parseEnvelope(previous.envelope);
     const target = ctx.provider.cloud ? `to ${ctx.provider.name}` : 'into this browser';
@@ -175,30 +173,86 @@ function keyNames(slots) {
   return [...new Set(slots.map((s) => s.label))].map((l) => `“${l}”`).join(', ');
 }
 
-async function renderVault() {
-  stopCodes();
-  ['#v-create', '#v-locked', '#v-unlocked', '#vault-actions'].forEach((s) => show($(s), false));
-  $('#v-meta').textContent = '';
+let view = 0;
+let deadline = 0;
+let expiryTimer;
+let sessionId = null;
+let scan = 0;
+let bulkRead = 0;
 
-  if (await store.getSession()) {
-    try {
-      const state = await ctx.vault.current();
-      await renderUnlocked(state);
-      return;
-    } catch (err) {
-      log.warn('session present but cached vault unusable; showing locked view', err.message);
-      await store.lock();
-    }
-  }
-  // Locked, possibly by the auto-lock: drop any secrets being added or reviewed.
+function clearUnlocked() {
+  view++;
+  clearTimeout(expiryTimer);
+  sessionId = null;
+  deadline = 0;
+  stopCodes();
+  stopCodes = () => {};
+  $('#codes').replaceChildren();
+  $('#slots').replaceChildren();
+  show($('#v-unlocked'), false);
+  show($('#vault-actions'), false);
+  $('#v-meta').textContent = '';
+  $('#new-recovery-code').textContent = '';
+  show($('#new-recovery-box'), false);
+  $('#unlock-code').value = '';
+  $('#domains-dialog').close();
+  $('#domains-rows').replaceChildren();
+  $('#domains-title').textContent = '';
+  editedEntry = null;
   closeAdd();
   closeBulk();
-  $('#domains-dialog').close();
   setUnfinishedKey(null);
+  clearCreation();
   allShown = false;
+}
+
+function setDeadline(session) {
+  clearTimeout(expiryTimer);
+  sessionId = session.id;
+  deadline = session.unlockedUntil;
+  expiryTimer = setTimeout(isActive, Math.max(0, deadline - Date.now()));
+}
+
+function isActive() {
+  if (!sessionId) return false;
+  if (Date.now() < deadline) return true;
+  // Hide first, then consult storage in case another page renewed the session.
+  clearUnlocked();
+  refreshAll().catch((err) => setStatus(status, err.message, 'error'));
+  return false;
+}
+
+async function renderVault() {
+  const render = ++view;
+  stopCodes();
+  stopCodes = () => {};
+  ['#v-create', '#v-locked', '#v-unlocked', '#vault-actions'].forEach((s) => show($(s), false));
+  $('#v-meta').textContent = '';
+  const session = await store.getSession(ctx.backend.id);
+  if (render !== view) return;
+  if (session) {
+    try {
+      const state = await ctx.vault.current();
+      if (render !== view) return;
+      setDeadline(state.session);
+      if (isActive()) await renderUnlocked(state, render);
+      return;
+    } catch (err) {
+      if (render !== view) return;
+      log.warn('session present but cached vault unusable; showing locked view', err.message);
+      clearUnlocked();
+      await store.lock(session.id);
+      return;
+    }
+  }
+  clearUnlocked();
+  const lockedView = view;
   try {
-    loaded = await ctx.vault.loadForUnlock();
+    const next = await ctx.vault.loadForUnlock();
+    if (lockedView !== view) return;
+    loaded = next;
   } catch (err) {
+    if (lockedView !== view) return;
     if (err instanceof NoVaultError) {
       renderCreate();
       show($('#v-create'));
@@ -209,10 +263,11 @@ async function renderVault() {
   $('#v-meta').textContent = 'Locked';
   const usable = ctx.vault.usableKeySlots(loaded.envelope, localRpIds());
   show($('#unlock-key'), usable.length > 0);
+  show($('#unlock-local-key'), new Set(usable.map((s) => s.rp_id)).size > 1);
   $('#locked-keys').textContent = usable.length ? `Keys enrolled in this browser: ${keyNames(usable)}.` : '';
   if (!usable.length) setStatus(status, 'No security key is enrolled for this browser yet. Unlock with the recovery code, then add this browser’s key.', 'warn');
   await renderSshBackups(loaded.envelope);
-  show($('#v-locked'));
+  if (lockedView === view) show($('#v-locked'));
 }
 
 // One download per SSH backup: its age file holds the code that unlocks.
@@ -231,7 +286,7 @@ async function renderSshBackups(envelope) {
 
 const SLOT_TYPE_NAMES = { 'fido2-prf': 'Security key', 'recovery-code': 'Recovery code', 'ssh-age': 'SSH key backup' };
 
-async function renderUnlocked({ envelope, payload, session }) {
+async function renderUnlocked({ envelope, payload, session }, render) {
   show($('#v-unlocked'));
   const entries = payload.entries.filter((e) => !e.deleted).sort((a, b) => displayName(a).localeCompare(displayName(b)));
   const saved = new Date(payload.saved_at ?? envelope.created_at);
@@ -239,7 +294,7 @@ async function renderUnlocked({ envelope, payload, session }) {
   show($('#vault-actions'));
   // Hidden until asked for, so the page can be open (or shared on screen) without showing codes.
   stopCodes = renderCodeList($('#codes'), entries, {
-    concealed: true,
+    concealed: true, isActive,
     emptyText: 'No codes yet. Use Add code or Bulk import.',
     actions: (entry) => [
       el('span', { class: 'pill', title: 'Domains where this code may be filled' }, entry.domains.map((d) => (entry.autofill_off?.includes(d) ? `${d} (autofill off)` : d)).join(', ') || 'no domains'),
@@ -254,6 +309,7 @@ async function renderUnlocked({ envelope, payload, session }) {
   show($('#toggle-codes'), entries.length > 0);
 
   const shared = await hasKeyAccess();
+  if (view !== render || !isActive()) return;
   $('#keys-access').textContent = shared ? '' : `Touchcode has no site access to ${SHARED_RP_ID}, the reserved name that lets one key work in every browser, so new keys work only in this browser. Allow it in the extension's site access settings.`;
   show($('#keys-access'), !shared);
   const tbody = $('#slots');
@@ -273,7 +329,7 @@ async function renderUnlocked({ envelope, payload, session }) {
       );
     }),
   );
-  tbody.replaceChildren(...rows);
+  if (view === render && isActive()) tbody.replaceChildren(...rows);
 }
 
 let editedEntry = null;
@@ -314,8 +370,8 @@ async function saveDomains() {
     target.updated_at = new Date().toISOString();
   });
   $('#domains-dialog').close();
-  setStatus(status, 'Domains saved.', 'ok');
   await renderVault();
+  setStatus(status, 'Domains saved.', 'ok');
 }
 
 async function deleteEntry(entry) {
@@ -323,8 +379,8 @@ async function deleteEntry(entry) {
   await ctx.vault.mutate(`delete ${entry.id}`, ({ payload }) => {
     payload.entries = payload.entries.filter((e) => e.id !== entry.id);
   });
-  setStatus(status, `Deleted. Older vault versions in ${ctx.provider.name} and exported files still contain it.`, 'ok');
   await renderVault();
+  setStatus(status, `Deleted. Older vault versions in ${ctx.provider.name} and exported files still contain it.`, 'ok');
 }
 
 function keyModel(payload, slot) {
@@ -355,7 +411,12 @@ async function shareKey(slot) {
   const { envelope } = await ctx.vault.current();
   const shared = envelope.slots.filter((s) => s.type === 'fido2-prf' && s.rp_id === SHARED_RP_ID);
   setStatus(status, `Touch “${slot.label}” to register it for other browsers. Most keys need a second touch to add it to the vault.`, 'info');
+  const started = view;
   const key = await withKey(() => enrollSecurityKey({ label: slot.label, exclude: shared, rpIds: [SHARED_RP_ID] }));
+  if (started !== view || !isActive()) {
+    key.prfOutput?.fill(0);
+    return;
+  }
   setUnfinishedKey({ key, done: `“${slot.label}” now works in Chrome, Edge and Firefox 150 or newer, wherever this vault is opened. Its older entry, marked ⚠, still works; revoke it if you like.` });
   await finishKey();
 }
@@ -364,25 +425,28 @@ async function renameSlot(slot) {
   const input = prompt('New name for this key (shown when unlocking, in every browser):', slot.label);
   if (input === null || input.trim() === slot.label) return;
   await ctx.vault.renameSlot(slot.id, validateKeyName(input.trim()));
-  setStatus(status, `Key renamed to “${input.trim()}”.`, 'ok');
   await renderVault();
+  setStatus(status, `Key renamed to “${input.trim()}”.`, 'ok');
 }
 
 async function revokeSlot(slot) {
   if (!confirm(`Revoke “${slot.label}”? It will no longer open the vault. Everything else that opens it keeps working, and you don’t need it here now.`)) return;
   const { envelope } = await ctx.vault.revokeSlot(slot.id);
-  setStatus(status, `“${slot.label}” was revoked. ${await offerCleanup(envelope.version)}`, 'ok');
   await renderVault();
+  setStatus(status, `“${slot.label}” was revoked. ${await offerCleanup(envelope.version)}`, 'ok');
 }
 
 async function replaceRecovery() {
   if (!confirm('Create a new recovery code? The current one will no longer open the vault. Your keys and SSH backups keep working.')) return;
   const { bytes, code } = newRecoveryCode();
+  if (!confirm(`Save this new recovery code before continuing. Once saved, it replaces the previous code.\n\n${code}`)) return;
+  const id = sessionId;
   const { envelope } = await ctx.vault.replaceRecoveryCode(bytes);
+  if (id !== sessionId || !isActive()) return;
   $('#new-recovery-code').textContent = code;
   show($('#new-recovery-box'));
-  setStatus(status, `Recovery code replaced: write down the new one below. ${await offerCleanup(envelope.version)}`, 'ok');
   await renderVault();
+  setStatus(status, `Recovery code replaced: write down the new one below. ${await offerCleanup(envelope.version)}`, 'ok');
 }
 
 // Versions from before a revocation still open with what was revoked.
@@ -419,6 +483,7 @@ function openAdd() {
 
 // Clears what was typed or scanned: secrets should not outlive the panel.
 function closeAdd() {
+  scan++;
   stopCamera();
   for (const id of ADD_FIELDS) $(id).value = '';
   $('#add-autofill').checked = true;
@@ -459,7 +524,9 @@ function useScannedUri(text) {
 }
 
 async function readQrFile(file) {
-  useScannedUri(await decodeQrFile(file));
+  const request = ++scan;
+  const text = await decodeQrFile(file);
+  if (request === scan && panelOpen('#add-panel') && isActive()) useScannedUri(text);
 }
 
 async function addCode() {
@@ -486,8 +553,8 @@ async function addCode() {
     payload.entries.push(entry);
   });
   closeAdd();
-  setStatus(status, `Added ${displayName(entry)}.`, 'ok');
   await renderVault();
+  setStatus(status, `Added ${displayName(entry)}.`, 'ok');
 }
 
 // ---------------------------------------------------------------- webcam
@@ -579,6 +646,17 @@ function stopCamera() {
 let pendingKeys = [];
 let pendingRecovery = null;
 
+function clearCreation() {
+  for (const key of pendingKeys) key.prfOutput?.fill(0);
+  pendingKeys = [];
+  pendingRecovery?.bytes.fill(0);
+  pendingRecovery = null;
+  $('#create-code').textContent = '';
+  $('#create-confirm').value = '';
+  $('#create-keys').replaceChildren();
+  show($('#create-step2'), false);
+}
+
 function renderCreate() {
   const list = $('#create-keys');
   list.replaceChildren(...pendingKeys.map((k) => el('li', {}, k.label)));
@@ -590,7 +668,12 @@ function renderCreate() {
 async function createEnroll() {
   const label = validateKeyName($('#create-label').value.trim() || `Security key ${pendingKeys.length + 1}`);
   assert(!pendingKeys.some((k) => k.label === label), 'Give each key its own name so you can tell them apart.');
+  const started = view;
   const key = await withKey(() => enrollSecurityKey({ label, exclude: pendingKeys.map((k) => ({ rp_id: k.rpId, credential_id: toBase64Url(k.credentialId) })) }));
+  if (started !== view) {
+    key.prfOutput?.fill(0);
+    return;
+  }
   pendingKeys.push(key);
   if (!pendingRecovery) {
     pendingRecovery = newRecoveryCode();
@@ -612,12 +695,9 @@ async function createFinish() {
       onTouch: (label) => setStatus(status, `Touch “${label}” now. If a different key blinks, unplug that one and try again.`, 'info'),
     }),
   );
-  pendingKeys = [];
-  pendingRecovery = null;
-  $('#create-code').textContent = '';
-  $('#create-confirm').value = '';
-  setStatus(status, 'Vault created and unlocked.', 'ok');
+  clearCreation();
   await renderVault();
+  setStatus(status, 'Vault created and unlocked.', 'ok');
 }
 
 // ---------------------------------------------------------------- keys
@@ -628,7 +708,10 @@ async function createFinish() {
 let unfinishedKey = null;
 
 function setUnfinishedKey(next) {
-  // The old key's secret is not zeroed: a save still running may be using it.
+  if (unfinishedKey && !next) {
+    unfinishedKey.key.prfOutput?.fill(0);
+    $('#key-unfinished-name').textContent = '';
+  }
   unfinishedKey = next;
   show($('#key-unfinished'), false);
 }
@@ -645,9 +728,10 @@ async function finishKey() {
     if (err instanceof DOMException) throw new Error(`“${key.label}” is registered, but it did not answer the second request. If you have other security keys plugged in, unplug them and press Finish adding. If it never blinks on its own, this browser can't unlock with it; some fingerprint keys work only in Firefox.`);
     throw err;
   }
+  if (unfinishedKey?.key !== key) return;
   setUnfinishedKey(null);
-  setStatus(status, done, 'ok');
   await renderVault();
+  setStatus(status, done, 'ok');
 }
 
 async function addKey() {
@@ -655,7 +739,12 @@ async function addKey() {
   const { envelope } = await ctx.vault.current();
   assert(!envelope.slots.some((s) => s.label === label), `A key named “${label}” already exists. Give this one its own name.`);
   const enrolledHere = ctx.vault.usableKeySlots(envelope, localRpIds());
+  const started = view;
   const key = await withKey(() => enrollSecurityKey({ label, exclude: enrolledHere }));
+  if (started !== view || !isActive()) {
+    key.prfOutput?.fill(0);
+    return;
+  }
   $('#newkey-label').value = '';
   setUnfinishedKey({ key, done: `Added key “${label}”.` });
   await finishKey();
@@ -665,19 +754,17 @@ async function addSsh() {
   const { slot } = await ctx.vault.addSshKeySlot($('#ssh-key').value, $('#ssh-label').value);
   $('#ssh-key').value = '';
   $('#ssh-label').value = '';
-  setStatus(status, `Added SSH key backup “${slot.label}” (${await fingerprintOf(slot)}). To test it, lock the vault and follow “Get the code from an SSH key backup”.`, 'ok');
   await renderVault();
+  setStatus(status, `Added SSH key backup “${slot.label}” (${await fingerprintOf(slot)}). To test it, lock the vault and follow “Get the code from an SSH key backup”.`, 'ok');
 }
 
 // ---------------------------------------------------------------- export / import
 
 async function exportVault() {
-  try {
-    await ctx.vault.refresh();
-  } catch (err) {
-    log.warn('export: could not sync first, exporting the cached version', err.message);
-  }
-  const { filename, bytes } = await ctx.vault.exportFile();
+  const file = await ctx.vault.exportLatest(({ version, cachedAt }) =>
+    confirm(`Offline. Export cached version ${version} from ${new Date(cachedAt).toLocaleString()}? It may be missing newer changes.`));
+  if (!file) return;
+  const { filename, bytes } = file;
   download(filename, bytes, 'application/json');
   setStatus(status, `Exported ${filename}. It is encrypted; keep it with your recovery code somewhere safe.`, 'ok');
 }
@@ -702,7 +789,11 @@ async function importVault(input) {
     merged: `Added ${result.added} code(s) from the file.`,
     unchanged: 'This vault already has every code in that file.',
   };
-  setStatus(status, messages[result.result], 'ok');
+  if (result.divergent) {
+    setStatus(status, `Could not confirm shared history. Added ${result.added} missing codes and kept this vault’s credentials, domains and edits. Review both copies for conflicts.`, 'warn');
+  } else {
+    setStatus(status, messages[result.result], 'ok');
+  }
   await renderVault();
 }
 
@@ -712,6 +803,7 @@ async function importVault(input) {
 let bulk = null;
 
 function endBulk() {
+  bulkRead++;
   bulk = null;
   $('#bulk-rows').replaceChildren();
   show($('#bulk-review'), false);
@@ -733,9 +825,11 @@ async function readBulkFile(input) {
   input.value = '';
   if (!file) return;
   endBulk();
-  await store.touchSession();
+  const request = bulkRead;
+  if (!await store.touchSession(sessionId)) return;
   const { importer, items, skipped } = parseAuthenticatorExport(new Uint8Array(await file.arrayBuffer()));
   const { payload } = await ctx.vault.current();
+  if (bulkRead !== request || !isActive()) return;
   const have = new Set(payload.entries.map((e) => e.secret));
   const rows = items.map((item) => {
     let secret = null;
@@ -780,8 +874,8 @@ async function saveBulk() {
   const { added, duplicates } = await ctx.vault.addEntries(entries, `import from ${bulk.importer.name}`);
   const copyOnly = entries.filter((e) => e.domains.length === 0).length;
   closeBulk();
-  setStatus(status, `Imported ${added} code(s)${duplicates ? `, ${duplicates} already present` : ''}.${copyOnly ? ` ${copyOnly} have no domains, so they can be copied but not filled; add domains with each code’s Domains button.` : ''} Delete the export file: it is not encrypted.`, 'ok');
   await renderVault();
+  setStatus(status, `Imported ${added} code(s)${duplicates ? `, ${duplicates} already present` : ''}.${copyOnly ? ` ${copyOnly} have no domains, so they can be copied but not filled; add domains with each code’s Domains button.` : ''} Delete the export file: it is not encrypted.`, 'ok');
 }
 
 // ---------------------------------------------------------------- settings
@@ -831,21 +925,27 @@ async function main() {
   onKey('#create-finish', createFinish);
   onKey('#unlock-key', async () => {
     await withKey(() => ctx.vault.unlockWithSecurityKey(loaded, localRpIds()));
-    setStatus(status, 'Unlocked.', 'ok');
     await renderVault();
+    setStatus(status, 'Unlocked.', 'ok');
+  });
+  on('#unlock-local-key', async () => {
+    await withKey(() => ctx.vault.unlockWithSecurityKey(loaded, [ownRpId()]));
+    await renderVault();
+    setStatus(status, 'Unlocked with a browser-only key.', 'ok');
   });
   on('#unlock-code-btn', async () => {
     await ctx.vault.unlockWithRecoveryCode(loaded, $('#unlock-code').value);
     $('#unlock-code').value = '';
-    setStatus(status, 'Unlocked with recovery code. Consider adding this browser’s security key below.', 'ok');
     await renderVault();
+    setStatus(status, 'Unlocked with recovery code. Consider adding this browser’s security key below.', 'ok');
   });
   on('#refresh', async () => {
     await ctx.vault.refresh();
-    setStatus(status, 'Synced.', 'ok');
     await renderVault();
+    setStatus(status, 'Synced.', 'ok');
   });
   on('#lock', async () => {
+    clearUnlocked();
     await store.lock();
     await renderVault();
   });
@@ -872,6 +972,7 @@ async function main() {
   });
   // A camera left running in a background tab would keep its light on.
   document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) isActive();
     if (document.hidden && camera) cameraFailed('Camera paused while this tab was hidden.');
   });
   on('#add', addCode);
@@ -919,14 +1020,19 @@ async function main() {
   $('#bulk-rows').addEventListener('input', () => {
     if (Date.now() - lastTouch < 15_000) return;
     lastTouch = Date.now();
-    store.touchSession().catch((err) => log.warn('could not postpone auto-lock', err.message));
+    store.touchSession(sessionId).catch((err) => log.warn('could not postpone auto-lock', err.message));
   });
-  // Re-render when the vault locks or unlocks, or the storage changes, in another
-  // page; a postponed auto-lock changes the session too, but nothing to show.
-  const lockedOrUnlocked = (change) => !change || !change.oldValue !== !change.newValue || change.oldValue?.vaultId !== change.newValue?.vaultId;
+  window.addEventListener('pageshow', isActive);
+  window.addEventListener('focus', isActive);
   ext().storage.onChanged.addListener((changes, area) => {
-    if (!switching && ((area === 'session' && lockedOrUnlocked(changes['tc.session'])) || (area === 'local' && 'tc.config' in changes))) {
-      log.debug('state changed elsewhere, re-rendering', { area });
+    if (switching) return;
+    const change = area === 'session' && changes['tc.session'];
+    if (change?.newValue?.id && change.newValue.id === sessionId) {
+      setDeadline(change.newValue);
+      return;
+    }
+    if (change || (area === 'local' && 'tc.config' in changes)) {
+      clearUnlocked();
       refreshAll().catch((err) => setStatus(status, err.message, 'error'));
     }
   });

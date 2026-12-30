@@ -25,22 +25,24 @@ jobs:
     if: github.server_url == 'https://github.com'
     uses: ./.github/workflows/ci.yml
 
-  release:
-    name: Build and publish
+  chrome:
+    name: Build and sign Chrome
     needs: ci
     if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write      # create the release
-      id-token: write      # sign the provenance attestation
-      attestations: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      min_chrome: ${{ steps.build.outputs.chrome }}
+      min_firefox: ${{ steps.build.outputs.firefox }}
     defaults:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
       - name: Install zip
@@ -58,7 +60,11 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        run: node build.mjs
+        id: build
+        run: |
+          node build.mjs
+          echo "chrome=$(node -p "require('./dist/chrome/manifest.json').minimum_chrome_version")" >> "$GITHUB_OUTPUT"
+          echo "firefox=$(node -p "require('./dist/firefox/manifest.json').browser_specific_settings.gecko.strict_min_version")" >> "$GITHUB_OUTPUT"
 
       - name: Pack and sign the Chrome extension
         env:
@@ -75,61 +81,127 @@ jobs:
           (umask 077 && printf '%s\n' "$CHROME_CRX_KEY" > "$key")
           node scripts/crx.mjs "dist/touchcode-chrome-$VERSION.zip" "$key" "dist/touchcode-$VERSION.crx" chrome-public-key.txt
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chrome
+          path: extension/dist/touchcode-${{ steps.version.outputs.version }}.crx
+          if-no-files-found: error
+
+  firefox:
+    name: Sign Firefox
+    needs: chrome
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      file: ${{ steps.firefox.outputs.file }}
+      signed: ${{ steps.firefox.outputs.signed }}
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - run: ../.github/scripts/apt-install.sh zip
+      - run: node build.mjs
+      - name: Install locked signing dependencies without credentials
+        working-directory: .github/signing
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Sign the Firefox extension with addons.mozilla.org
         id: firefox
         env:
-          AMO_API_KEY: ${{ secrets.AMO_API_KEY }}
-          AMO_API_SECRET: ${{ secrets.AMO_API_SECRET }}
-          VERSION: ${{ steps.version.outputs.version }}
+          WEB_EXT_API_KEY: ${{ secrets.AMO_API_KEY }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_API_SECRET }}
+          VERSION: ${{ needs.chrome.outputs.version }}
         run: |
           set -euo pipefail
-          if [ -z "$AMO_API_KEY" ] || [ -z "$AMO_API_SECRET" ]; then
+          if [ -z "$WEB_EXT_API_KEY" ] || [ -z "$WEB_EXT_API_SECRET" ]; then
             echo "::warning::No AMO_API_KEY/AMO_API_SECRET: the Firefox package is published unsigned"
             cp "dist/touchcode-firefox-$VERSION.zip" "dist/touchcode-$VERSION-unsigned.xpi"
             echo "file=touchcode-$VERSION-unsigned.xpi" >> "$GITHUB_OUTPUT"
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          npx --yes web-ext@10 sign --source-dir dist/firefox --artifacts-dir "$RUNNER_TEMP/amo" \
-            --channel unlisted --api-key "$AMO_API_KEY" --api-secret "$AMO_API_SECRET"
+          ../.github/signing/node_modules/.bin/web-ext sign --no-config-discovery --source-dir dist/firefox --artifacts-dir "$RUNNER_TEMP/amo" \
+            --channel unlisted
           mv "$RUNNER_TEMP"/amo/*.xpi "dist/touchcode-$VERSION.xpi"
           echo "file=touchcode-$VERSION.xpi" >> "$GITHUB_OUTPUT"
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: firefox
+          path: extension/dist/${{ steps.firefox.outputs.file }}
+          if-no-files-found: error
+
+  publish:
+    name: Verify packages and publish
+    needs: [chrome, firefox]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chrome
+          path: extension/dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: firefox
+          path: extension/firefox
+      - name: Collect the Firefox package
+        env:
+          XPI: ${{ needs.firefox.outputs.file }}
+          VERSION: ${{ needs.chrome.outputs.version }}
+        run: |
+          [[ "$XPI" == "touchcode-$VERSION.xpi" || "$XPI" == "touchcode-$VERSION-unsigned.xpi" ]] || exit 1
+          mv "firefox/$XPI" dist/
       - name: Checksums
         working-directory: extension/dist
         env:
-          VERSION: ${{ steps.version.outputs.version }}
-          XPI: ${{ steps.firefox.outputs.file }}
+          VERSION: ${{ needs.chrome.outputs.version }}
+          XPI: ${{ needs.firefox.outputs.file }}
         run: sha256sum "touchcode-$VERSION.crx" "$XPI" | tee SHA256SUMS
 
       # Lets anyone check that a download was built here, from this tag:
       #   gh attestation verify <file> --repo <owner>/<repo>
-      - uses: actions/attest-build-provenance@v4
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: |
-            extension/dist/touchcode-${{ steps.version.outputs.version }}.crx
-            extension/dist/${{ steps.firefox.outputs.file }}
+            extension/dist/touchcode-${{ needs.chrome.outputs.version }}.crx
+            extension/dist/${{ needs.firefox.outputs.file }}
 
       - name: Publish the release
         env:
+          GH_REPO: ${{ github.repository }}
+          CHROME_MIN: ${{ needs.chrome.outputs.min_chrome }}
+          FIREFOX_MIN: ${{ needs.chrome.outputs.min_firefox }}
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          XPI: ${{ steps.firefox.outputs.file }}
-          XPI_SIGNED: ${{ steps.firefox.outputs.signed }}
+          VERSION: ${{ needs.chrome.outputs.version }}
+          XPI: ${{ needs.firefox.outputs.file }}
+          XPI_SIGNED: ${{ needs.firefox.outputs.signed }}
         run: |
           set -euo pipefail
           if [ "$XPI_SIGNED" = true ]; then
-            firefox="Firefox 130+ (150+ to share keys with other browsers). Signed by Mozilla: open the file in Firefox to install it."
+            firefox="Firefox ${FIREFOX_MIN}+ (150+ to share keys with other browsers). Signed by Mozilla: open the file in Firefox to install it."
           else
-            firefox="Firefox 130+ (150+ to share keys with other browsers). **Unsigned**: release Firefox only loads it as a temporary add-on, from \`about:debugging\`."
+            firefox="Firefox ${FIREFOX_MIN}+ (150+ to share keys with other browsers). **Unsigned**: release Firefox only loads it as a temporary add-on, from \`about:debugging\`."
           fi
           cat > "$RUNNER_TEMP/notes.md" <<NOTES
           ## Packages
 
           | File | For |
           |---|---|
-          | \`touchcode-$VERSION.crx\` | Chrome and Edge 118+. On Linux, turn on Developer mode in \`chrome://extensions\` and drag the file onto the page. Chrome on Windows and macOS installs extensions from outside the Chrome Web Store only through enterprise policy; otherwise extract it with \`unzip\` (it warns about the signed header at the start, which is expected) and use **Load unpacked**. |
+          | \`touchcode-$VERSION.crx\` | Chrome and Edge ${CHROME_MIN}+. On Linux, turn on Developer mode in \`chrome://extensions\` and drag the file onto the page. Chrome on Windows and macOS installs extensions from outside the Chrome Web Store only through enterprise policy; otherwise extract it with \`unzip\` (it warns about the signed header at the start, which is expected) and use **Load unpacked**. |
           | \`$XPI\` | $firefox |
           | \`SHA256SUMS\` | Checksums: \`sha256sum -c SHA256SUMS\` |
 

@@ -7,12 +7,12 @@ import { createLogger } from './lib/log.js';
 import * as store from './lib/store.js';
 import { loadContext } from './lib/context.js';
 import { $, el, show, setStatus, busy, renderCodeList } from './lib/ui.js';
-import { autofillDomain, eligibleTabHostname, entryMatchesHostname, selectForSite } from './lib/domain.js';
+import { autofillDomain, eligibleTabHostname, entryMatchesHostname } from './lib/domain.js';
 import { base32Decode } from './lib/base32.js';
 import { totp } from './lib/totp.js';
 import { fillInTab } from './lib/fill.js';
 import { displayName } from './lib/otpauth.js';
-import { explainWebauthnError, localRpIds, requestKeyAccess } from './lib/webauthn.js';
+import { explainWebauthnError, localRpIds, ownRpId, requestKeyAccess } from './lib/webauthn.js';
 import { NoVaultError } from './lib/vault-service.js';
 
 const log = createLogger('codes');
@@ -36,6 +36,39 @@ function keepOpen() {
   keepOpen.timer = setTimeout(() => window.close(), OPEN_MS);
 }
 
+const changedPage = 'The page changed. Open Touchcode again on the login page.';
+
+async function confirmSubdomain(tab, choices) {
+  const origin = new URL(tab.url).origin;
+  const checkTab = async () => {
+    const current = await targetTab();
+    if (!current?.url || new URL(current.url).origin !== origin) throw new Error(changedPage);
+  };
+  await checkTab();
+  const dialog = $('#add-host');
+  const rows = $('#host-choices');
+  $('#new-host').textContent = choices[0].hostname;
+  rows.replaceChildren(...choices.map((choice) => el('div', {},
+    el('strong', {}, displayName(choice)),
+    el('p', { class: 'small muted' }, `Already allowed on ${choice.parent}`),
+    el('button', { class: 'primary', value: choice.id }, choice.autofill ? 'Add and autofill' : 'Add for manual fill'),
+  )));
+  dialog.returnValue = '';
+  dialog.showModal();
+  const deadline = Date.now() + OPEN_MS;
+  const timeout = setTimeout(() => dialog.close(''), OPEN_MS);
+  await new Promise((resolve) => dialog.addEventListener('close', resolve, { once: true }));
+  clearTimeout(timeout);
+  rows.replaceChildren();
+  if (Date.now() >= deadline) {
+    window.close();
+    return null;
+  }
+  if (!dialog.returnValue) return null;
+  await checkTab();
+  return dialog.returnValue;
+}
+
 // askForOthers() opens the vault again without a site filter; it is called
 // when the first opening left the other codes out of memory.
 function codesView(tab, hostname, askForOthers) {
@@ -46,12 +79,12 @@ function codesView(tab, hostname, askForOthers) {
   let stops = [];
 
   const fill = async (entry, code) => {
-    const result = await fillInTab(tab.id, code, entry.domains);
+    const result = await fillInTab(tab, code, entry.domains);
     if (result.filled) {
       window.close();
       return true;
     }
-    setStatus(status, result.reason === 'no_field' ? 'No code field found on the page. Click the field and try again, or copy the code.' : 'That page is not one of this code’s domains.', 'warn');
+    setStatus(status, result.reason === 'no_field' ? 'No code field found on the page. Click the field and try again, or copy the code.' : changedPage, 'warn');
     return false;
   };
   // Fills without showing the code, when exactly one code is for this site: with
@@ -61,8 +94,12 @@ function codesView(tab, hostname, askForOthers) {
     if (!domain) return false;
     try {
       const { code } = await totp(base32Decode(matches[0].secret), matches[0]);
-      const result = await fillInTab(tab.id, code, [domain], { auto: true });
+      const result = await fillInTab(tab, code, [domain], { auto: true });
       if (result.filled) return true;
+      if (result.reason === 'domain_mismatch') {
+        setStatus(status, changedPage, 'warn');
+        return false;
+      }
       log.info('not filled automatically', { reason: result.reason });
     } catch (err) {
       log.warn('automatic fill failed', err?.message);
@@ -160,7 +197,10 @@ async function main() {
   const hostname = eligibleTabHostname(tab?.url);
   // On a site with codes, the other codes are dropped right after decrypting;
   // showing them takes another touch.
-  let select = hostname ? selectForSite(hostname) : undefined;
+  let site = { hostname, confirmSubdomain: (choices) => confirmSubdomain(tab, choices) };
+  // Confirming a new domain writes a new version. A later request for the
+  // other codes must use the latest file, not the pre-approval version.
+  const fileForUnlock = () => site ? loaded : ctx.vault.loadForUnlock();
   const keyNames = slots.length === 1 ? `“${slots[0].label}”` : `any of: ${slots.map((s) => `“${s.label}”`).join(', ')}`;
   const prompt = (what) => {
     $('#touch-prompt').textContent = slots.length
@@ -171,10 +211,12 @@ async function main() {
   show($('#touch'));
   show($('#touch-key'), slots.length > 0);
 
+  show($('#touch-local-key'), new Set(slots.map((s) => s.rp_id)).size > 1);
+  let selectedIds = rpIds;
   let opened = null; // 'key' or 'code'
   const withKey = async () => {
     try {
-      const payload = await ctx.vault.openWithSecurityKey(loaded, rpIds, { select });
+      const payload = await ctx.vault.openWithSecurityKey(await fileForUnlock(), selectedIds, site);
       opened = 'key';
       await showPayload(payload);
     } catch (err) {
@@ -182,7 +224,7 @@ async function main() {
     }
   };
   const showPayload = codesView(tab, hostname, (event) => {
-    select = undefined;
+    site = undefined;
     if (opened === 'code') {
       prompt('to show the other codes, or enter the code again');
       show($('#codes'), false);
@@ -197,7 +239,12 @@ async function main() {
       await withKey();
     });
   });
+  $('#touch-local-key').addEventListener('click', (e) => {
+    selectedIds = [ownRpId()];
+    busy(e.currentTarget, status, withKey);
+  });
   $('#touch-key').addEventListener('click', (e) => {
+    selectedIds = rpIds;
     const access = requestKeyAccess();
     busy(e.currentTarget, status, async () => {
       await access;
@@ -206,8 +253,9 @@ async function main() {
   });
   $('#use-code').addEventListener('click', (e) =>
     busy(e.currentTarget, status, async () => {
-      const payload = await ctx.vault.openWithRecoveryCode(loaded, $('#code').value, { select });
+      const code = $('#code').value;
       $('#code').value = '';
+      const payload = await ctx.vault.openWithRecoveryCode(await fileForUnlock(), code, site);
       opened = 'code';
       await showPayload(payload);
     }),

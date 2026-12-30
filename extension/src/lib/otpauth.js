@@ -79,7 +79,8 @@ export function validateEntry(entry) {
   validateTotpParams(entry);
   normalizeSecret(entry.secret);
   assert(Array.isArray(entry.domains), 'entry.domains must be an array', { id: entry.id });
-  assert(entry.autofill_off === undefined || (Array.isArray(entry.autofill_off) && entry.autofill_off.every((d) => typeof d === 'string')), 'entry.autofill_off must be an array of domains', { id: entry.id });
+  assert(entry.domains.every((d) => normalizeDomain(d) === d), 'entry.domains must contain normalized hostnames', { id: entry.id });
+  assert(entry.autofill_off === undefined || (Array.isArray(entry.autofill_off) && entry.autofill_off.every((d) => entry.domains.includes(d))), 'entry.autofill_off must contain only bound hostnames', { id: entry.id });
 }
 
 export function displayName(entry) {

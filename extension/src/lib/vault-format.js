@@ -95,6 +95,10 @@ export function validateHeader(h) {
   assertInt(h.version, 'version', { min: 1, max: 9_999_999_999 });
   assertString(h.created_at, 'created_at', { max: 40 });
   assert(Array.isArray(h.slots) && h.slots.length >= 1 && h.slots.length <= MAX_SLOTS, 'slots must be 1..32 entries', { count: h.slots?.length });
+  if (h.ancestors !== undefined) {
+    assert(Array.isArray(h.ancestors) && h.ancestors.length <= 32, 'invalid vault history');
+    h.ancestors.forEach((digest) => b64Field(digest, 'ancestor digest', 32));
+  }
   if (h.rekey !== undefined) {
     assertInt(h.rekey?.epoch, 'rekey.epoch', { min: 1 });
     b64Field(h.rekey.proof, 'rekey.proof', 32);

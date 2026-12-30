@@ -5,7 +5,7 @@
 // token), the latest ENCRYPTED vault envelope (offline cache), and the highest
 // version seen per backend and vault (rollback detection). Nothing in
 // storage.local is a TOTP secret.
-import { assertBytes, assertInt, assertString } from './assert.js';
+import { assert, assertInt, assertString } from './assert.js';
 import { fromBase64Url, toBase64Url } from './bytes.js';
 import { ext } from './ext.js';
 import { createLogger, setLogLevel } from './log.js';
@@ -64,95 +64,186 @@ export async function setConfig(config) {
   log.info('storage provider saved', { provider: config.provider });
 }
 
-export async function getCache() {
-  return getLocal(KEYS.cache);
+// All pages (including the alarm worker) share this lock. Never hold it
+// over a network request, user prompt or cryptographic operation.
+let pending = Promise.resolve();
+function exclusive(fn) {
+  if (globalThis.navigator?.locks) return navigator.locks.request('tc.state', fn);
+  const result = pending.then(fn);
+  pending = result.catch(() => {});
+  return result;
 }
 
-export async function setCache(backendId, envelope, filename) {
-  assertString(backendId, 'backendId', { max: 2000 });
-  await setLocal(KEYS.cache, { backendId, envelope, filename, vaultId: envelope.vault_id, version: envelope.version, cachedAt: new Date().toISOString() });
-  log.debug('cached encrypted envelope', { backendId, filename, version: envelope.version });
+const GUARD = 'tc.generation';
+export async function generation() {
+  return (await ext().storage.session.get(GUARD))[GUARD] ?? null;
 }
 
-// Per backend: different backends legitimately hold different histories of
-// the same vault (e.g. after an import), but one backend must never go back.
-export async function getHighestSeen(backendId, vaultId) {
-  const all = (await getLocal(KEYS.highest)) ?? {};
-  // Keys without a backend predate providers, when everything was in Homefolder.
+function keyFor(backendId, vaultId) {
+  return `${backendId}|${vaultId}`;
+}
+
+function highest(all, backendId, vaultId) {
   const legacy = backendId.startsWith('homefolder:') ? all[vaultId] ?? 0 : 0;
-  return Math.max(all[`${backendId}|${vaultId}`] ?? 0, legacy);
+  return Math.max(all[keyFor(backendId, vaultId)] ?? 0, legacy);
 }
 
-// The newest data key generation (epochOf) seen there. Anything written with an
-// older key later on is a stale browser or a revoked key at work.
+export async function getHighestSeen(backendId, vaultId) {
+  return highest((await getLocal(KEYS.highest)) ?? {}, backendId, vaultId);
+}
+
 export async function getHighestEpoch(backendId, vaultId) {
-  return (await getLocal(KEYS.epochs))?.[`${backendId}|${vaultId}`] ?? 0;
+  return (await getLocal(KEYS.epochs))?.[keyFor(backendId, vaultId)] ?? 0;
 }
 
-async function raise(storageKey, key, value) {
-  const all = (await getLocal(storageKey)) ?? {};
-  if ((all[key] ?? 0) >= value) return;
-  all[key] = value;
-  await setLocal(storageKey, all);
-  log.debug('highest seen updated', { storageKey, key, value });
+export class StaleSnapshotError extends Error {
+  constructor() {
+    super('A newer vault or key is already known to this browser. Reopen Touchcode to use the latest version.');
+    this.name = 'StaleSnapshotError';
+  }
 }
 
-export async function noteSeen(backendId, vaultId, version, epoch) {
-  assertInt(version, 'version', { min: 1 });
-  assertInt(epoch, 'epoch', { min: 0 });
-  const key = `${backendId}|${vaultId}`;
-  await raise(KEYS.highest, key, version);
-  await raise(KEYS.epochs, key, epoch);
+async function checkSnapshot(backendId, envelope) {
+  const versions = (await getLocal(KEYS.highest)) ?? {};
+  const epochs = (await getLocal(KEYS.epochs)) ?? {};
+  const key = keyFor(backendId, envelope.vault_id);
+  const epoch = envelope.rekey?.epoch ?? 0;
+  if (envelope.version < highest(versions, backendId, envelope.vault_id) || epoch < (epochs[key] ?? 0)) {
+    throw new StaleSnapshotError();
+  }
+  versions[key] = envelope.version;
+  epochs[key] = epoch;
+  return { [KEYS.highest]: versions, [KEYS.epochs]: epochs };
+}
+
+export function getCache() {
+  return exclusive(async () => {
+    const cache = await getLocal(KEYS.cache);
+    if (cache) await checkSnapshot(cache.backendId, cache.envelope);
+    return cache;
+  });
+}
+
+// Write the verified file and both rollback records together. On quota
+// failure retain the counters and retire the stale offline copy.
+export function remember(backendId, envelope, filename, { session, unlock, guard, dekRaw, slotId, cachedAt } = {}) {
+  return exclusive(async () => {
+    if (guard !== undefined) assert(await generation() === guard, 'The lock or storage changed. Unlock again.');
+    const counters = await checkSnapshot(backendId, envelope);
+    if (session) {
+      try {
+        await requireCurrent(session);
+      } catch (err) {
+        // A durable save can finish after a switch. Keep its rollback
+        // records without replacing the new provider's offline copy.
+        if (dekRaw) {
+          const old = await getLocal(KEYS.cache);
+          if (old?.backendId === backendId && old.vaultId === envelope.vault_id && old.version < envelope.version) {
+            await ext().storage.local.remove(KEYS.cache);
+          }
+          await ext().storage.local.set(counters);
+        }
+        throw err;
+      }
+    }
+    const cache = { backendId, envelope, filename, vaultId: envelope.vault_id, version: envelope.version, cachedAt: cachedAt ?? new Date().toISOString() };
+    try {
+      await ext().storage.local.set({ ...counters, [KEYS.cache]: cache });
+    } catch (err) {
+      await ext().storage.local.remove(KEYS.cache);
+      await ext().storage.local.set(counters);
+      throw err;
+    }
+    if (unlock) {
+      const id = crypto.randomUUID();
+      await saveSession({ id, backendId, vaultId: envelope.vault_id, slotId: unlock.slotId, dek: toBase64Url(unlock.dekRaw) });
+    } else if (session && dekRaw) {
+      const s = await requireCurrent(session);
+      s.dek = toBase64Url(dekRaw);
+      if (slotId) s.slotId = slotId;
+      assert(await saveSession(s), 'vault session expired');
+    }
+  });
 }
 
 // ---- session -------------------------------------------------------------
 
 async function saveSession(session) {
-  await ext().storage.session.set({ [SESSION_KEY]: session });
+  const { autoLockMinutes } = await getSettings();
+  if (session.unlockedUntil && Date.now() >= session.unlockedUntil) return false;
+  session.unlockedUntil = Date.now() + autoLockMinutes * 60_000;
+  await ext().storage.session.set({ [SESSION_KEY]: session, [GUARD]: session.id });
   try {
     await ext().alarms.create(AUTOLOCK_ALARM, { when: session.unlockedUntil });
   } catch (err) {
     log.warn('could not schedule auto-lock alarm; pages still enforce expiry', err?.message);
   }
-}
-
-export async function startSession({ dekRaw, vaultId, slotId }) {
-  assertBytes(dekRaw, 'data key', 32);
-  const { autoLockMinutes } = await getSettings();
-  await saveSession({ dek: toBase64Url(dekRaw), vaultId, slotId, unlockedUntil: Date.now() + autoLockMinutes * 60_000 });
-  log.info('vault unlocked', { vaultId, slotId, autoLockMinutes });
-}
-
-// Restarts the auto-lock countdown while the vault is being worked on, and
-// switches to dekRaw if the vault got a new data key.
-// Never revives an expired session. Returns whether it was extended.
-export async function touchSession({ dekRaw } = {}) {
-  const s = (await ext().storage.session.get(SESSION_KEY))?.[SESSION_KEY];
-  if (!s || Date.now() >= s.unlockedUntil) return false;
-  const { autoLockMinutes } = await getSettings();
-  await saveSession({ ...s, ...(dekRaw && { dek: toBase64Url(dekRaw) }), unlockedUntil: Date.now() + autoLockMinutes * 60_000 });
-  log.debug('auto-lock postponed', { autoLockMinutes });
   return true;
 }
 
-export async function getSession() {
-  const out = await ext().storage.session.get(SESSION_KEY);
-  const s = out?.[SESSION_KEY];
-  if (!s) return null;
-  if (Date.now() >= s.unlockedUntil) {
-    log.info('session expired, locking');
-    await lock();
-    return null;
-  }
-  return { dekRaw: fromBase64Url(s.dek), vaultId: s.vaultId, slotId: s.slotId, unlockedUntil: s.unlockedUntil };
-}
-
-export async function lock() {
+async function clearSession() {
+  await ext().storage.session.set({ [GUARD]: crypto.randomUUID() });
   await ext().storage.session.remove(SESSION_KEY);
   try {
     await ext().alarms.clear(AUTOLOCK_ALARM);
   } catch {
-    /* alarms unavailable in tests */
+    // An obsolete alarm checks the current deadline before locking.
   }
-  log.info('vault locked');
+}
+
+async function active() {
+  const session = (await ext().storage.session.get(SESSION_KEY))[SESSION_KEY];
+  if (!session) return null;
+  if (!session.id || Date.now() >= session.unlockedUntil) {
+    await clearSession();
+    return null;
+  }
+  return session;
+}
+
+async function requireCurrent(expected) {
+  const s = await active();
+  assert(s && s.id === expected.id && s.backendId === expected.backendId && s.vaultId === expected.vaultId &&
+    s.dek === toBase64Url(expected.dekRaw), 'vault is locked or the session changed');
+  return s;
+}
+
+export function checkSession(expected) {
+  return exclusive(async () => { await requireCurrent(expected); });
+}
+
+export function touchSession(id) {
+  return exclusive(async () => {
+    const s = await active();
+    if (!s || (id !== undefined && id !== s.id)) return false;
+    return saveSession(s);
+  });
+}
+
+export function expireSession() {
+  return exclusive(async () => { await active(); });
+}
+
+export function getSession(backendId) {
+  return exclusive(async () => {
+    const s = await active();
+    if (!s || (backendId && backendId !== s.backendId)) return null;
+    const { dek, ...metadata } = s;
+    return { ...metadata, dekRaw: fromBase64Url(dek) };
+  });
+}
+
+export function lock(id, dekRaw) {
+  return exclusive(async () => {
+    if (id !== undefined && (await generation()) !== id) return;
+    if (dekRaw && (await active())?.dek !== toBase64Url(dekRaw)) return;
+    await clearSession();
+  });
+}
+
+export function switchConfig(config) {
+  return exclusive(async () => {
+    await clearSession();
+    await setConfig(config);
+  });
 }

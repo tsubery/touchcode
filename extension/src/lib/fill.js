@@ -1,6 +1,7 @@
 // Autofill. `fillOtpInPage` is serialized and run inside the page by
 // scripting.executeScript, so it must be self-contained (no imports, no closures).
 import { assert } from './assert.js';
+import { hostnameMatches } from './domain.js';
 import { ext } from './ext.js';
 import { createLogger } from './log.js';
 
@@ -8,10 +9,12 @@ const log = createLogger('fill');
 
 // auto: nobody pointed at a field, so fill only an empty one that is clearly for
 // a one-time code, and none at all when several could be it.
-export function fillOtpInPage(code, allowedDomains, auto = false) {
-  const host = location.hostname.toLowerCase();
-  const allowed = allowedDomains.some((d) => host === d || host.endsWith('.' + d));
-  if (!allowed) return { filled: false, reason: 'domain_mismatch', host };
+export function fillOtpInPage(code, domain, expectedOrigin, auto = false) {
+  // A tab can navigate while the user touches the key or chooses a code.
+  const host = location.hostname.toLowerCase().replace(/\.$/, '');
+  if (location.protocol !== 'https:' || location.origin !== expectedOrigin || host !== domain) {
+    return { filled: false, reason: 'domain_mismatch', host };
+  }
 
   const visible = (el) => {
     const r = el.getBoundingClientRect();
@@ -37,36 +40,45 @@ export function fillOtpInPage(code, allowedDomains, auto = false) {
     el.dispatchEvent(new Event('change', { bubbles: true }));
   };
 
-  // Split inputs: one box per digit.
+  // Prefer an explicit OTP field over incidental single-character boxes.
+  // Keep the usual unlabeled split layout only for one contiguous group.
   const single = inputs.filter((el) => el.maxLength === 1);
-  if (single.length === code.length && !(auto && single.some((el) => el.value))) {
+  const start = inputs.indexOf(single[0]);
+  const splitGroup = single.length === code.length && single.every((el, i) =>
+    el.form === single[0].form && el.parentElement === single[0].parentElement &&
+    inputs[start + i] === el && !otherCode(el));
+  const marked = inputs.filter((el) => el.autocomplete === 'one-time-code' && el.maxLength !== 1);
+  if (splitGroup && !marked.length && !(auto && single.some((el) => el.value))) {
     single.forEach((el, i) => setValue(el, code[i]));
     return { filled: true, how: 'split-digits', host };
   }
   const active = document.activeElement;
+  const fullLength = inputs.filter((el) => el.maxLength < 0 || el.maxLength >= code.length);
   const automatic = () => {
-    const empty = inputs.filter((el) => !el.value && !(el.maxLength >= 0 && el.maxLength < code.length));
-    const marked = empty.filter((el) => el.autocomplete === 'one-time-code');
-    const candidates = marked.length ? marked : empty.filter(looksLikeOtp);
+    const empty = fullLength.filter((el) => !el.value);
+    const candidates = marked.length ? marked.filter((el) => empty.includes(el)) : empty.filter(looksLikeOtp);
     return candidates.length === 1 ? candidates[0] : null;
   };
   const byHand = () =>
-    (active instanceof HTMLInputElement && inputs.includes(active) && active) ||
-    inputs.find((el) => el.autocomplete === 'one-time-code') ||
-    inputs.find(looksLikeOtp) ||
-    (inputs.length === 1 ? inputs[0] : null);
+    (active instanceof HTMLInputElement && fullLength.includes(active) && active) ||
+    fullLength.find((el) => el.autocomplete === 'one-time-code') ||
+    fullLength.find(looksLikeOtp) ||
+    (inputs.length === 1 ? fullLength[0] : null);
   const target = auto ? automatic() : byHand();
   if (!target) return { filled: false, reason: 'no_field', host };
   setValue(target, code);
   return { filled: true, how: target === active ? 'focused' : 'heuristic', host };
 }
 
-export async function fillInTab(tabId, code, domains, { auto = false } = {}) {
+export async function fillInTab(tab, code, domains, { auto = false } = {}) {
+  const { id: tabId, url } = tab;
   assert(Number.isInteger(tabId), 'tabId required');
   assert(/^\d{6,8}$/.test(code), 'code must be 6-8 digits');
-  assert(Array.isArray(domains) && domains.length > 0, 'entry has no bound domains');
-  log.info('filling code into tab', { tabId, domains, auto });
-  const results = await ext().scripting.executeScript({ target: { tabId, allFrames: false }, func: fillOtpInPage, args: [code, domains, auto] });
+  const target = new URL(url);
+  const domain = domains.find((d) => hostnameMatches(target.hostname, d));
+  assert(target.protocol === 'https:' && domain, 'This code is not bound to the original HTTPS page.');
+  log.info('filling code into tab', { tabId, domain, auto });
+  const results = await ext().scripting.executeScript({ target: { tabId, allFrames: false }, func: fillOtpInPage, args: [code, domain, target.origin, auto] });
   const result = results?.[0]?.result;
   log.info('fill result', result);
   assert(result, 'the page did not return a fill result');
